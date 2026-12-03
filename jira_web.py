@@ -26,6 +26,7 @@ from jira_outlook_v8 import (Config, Executor, Mail, OutlookAccess, SafetyError,
                              latest, mail_keys, norm, ticket_of, metadata_check)
 
 import jira_spec_export as spec_export
+import jira_spec_edge as spec_edge
 
 BASE = Path(__file__).resolve().parent
 KEY = re.compile(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', re.I)
@@ -1012,7 +1013,7 @@ class SpecificationRun:
         return notices
 
 
-def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None, grouping='nested', server='') -> bytes:
+def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None, grouping='nested', server='', download_mode='direct') -> bytes:
     esc = html.escape
     output = ''
     grouping = run.grouping if run else grouping
@@ -1041,9 +1042,11 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                                       '<select id="spec-origin" name="origin" required>'
                                       f'<option value="">Choisir le serveur</option>{options}</select>')
                 output += (f'<div class="spec-batch-card"><form class="spec-toolbar" method="post" action="/spec-batch">{hidden}'
-                           f'{origin_control}<button>Télécharger et classer le lot</button></form>'
-                           '<p class="mini">Le serveur choisi est mémorisé pour la prochaine recherche. '
-                           'Si la connexion du navigateur est nécessaire, télécharge depuis la ligne du ticket.</p></div>')
+                           f'{origin_control}<button name="mode" value="edge">Télécharger le lot avec Edge</button>'
+                           '<button class="quiet" name="mode" value="direct">Télécharger et classer le lot sans Edge</button></form>'
+                           '<p class="mini">Pour un portail qui demande une connexion : lance une fois '
+                           '<code>Installer_Mode_Edge.bat</code>, puis choisis le mode Edge. Connecte-toi dans '
+                           'la fenêtre qui s’ouvre si le portail te le demande. Le lot se classe ensuite ici.</p></div>')
             else:
                 output += '<p class="info">Ce lot ne contient pas de lien téléchargeable automatiquement. Ouvre les liens dans le tableau.</p>'
         if run and run.notices:
@@ -1109,7 +1112,8 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             output += '</td></tr>'
         output += '</tbody></table></div></section>'
     alert = f'<p class="alert">{esc(error)}</p>' if error else ''
-    download_search = (f'<button type="submit" name="download_server" value="{esc(server)}">Rechercher et télécharger</button>'
+    mode_hint = ' avec Edge' if download_mode == 'edge' else ''
+    download_search = (f'<button type="submit" name="download_server" value="{esc(server)}">Rechercher et télécharger{mode_hint}</button>'
                        f'<span class="mini">Serveur mémorisé : {esc(urlsplit(server).netloc)}</span>') if server else ''
     form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
             f'Aucune modification dans Jira ou Outlook. Le bouton Télécharger utilise ton accès Alfresco. '
@@ -1361,7 +1365,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/specifications':
             previous, grouping = spec_export.load_state(self.spec_state)
             return self.response(specifications_page(self.csrf, previous, menu=self.specifications_menu(), grouping=grouping,
-                                                      server=spec_export.approved_server(self.spec_state)))
+                                                      server=spec_export.approved_server(self.spec_state),
+                                                      download_mode=spec_export.saved_download_mode(self.spec_state)))
         if self.path in ('/', '/analyze'):
             if self.path == '/analyze' or not type(self).overview or time.monotonic()-type(self).overview[2] >= 1800:
                 try:
@@ -1452,14 +1457,15 @@ class Handler(BaseHTTPRequestHandler):
         if requested:
             approved = spec_export.approved_server(self.spec_state)
             if approved == requested and approved in run.origins():
-                return self.download_spec_run(run, approved)
+                return self.download_spec_run(run, approved, spec_export.saved_download_mode(self.spec_state))
             run.notices += ('Aucun fichier compatible sur le serveur mémorisé. Vérifie les résultats avant de lancer le lot.',)
         return self.show_spec_run(run, menu=menu)
 
     def show_spec_run(self, run, menu=None):
         return self.response(specifications_page(self.csrf, run.raw, run.results, run.base,
                                                   menu=menu if menu is not None else self.specifications_menu(),
-                                                  run=run, root=self.spec_root, server=spec_export.approved_server(self.spec_state)))
+                                                  run=run, root=self.spec_root, server=spec_export.approved_server(self.spec_state),
+                                                      download_mode=spec_export.saved_download_mode(self.spec_state)))
 
     def authorized_spec_run(self, csrf, nonce):
         run = type(self).spec_run
@@ -1473,13 +1479,14 @@ class Handler(BaseHTTPRequestHandler):
         if approved not in run.origins():
             raise SafetyError('Choisis un serveur Alfresco proposé dans les résultats.')
         run.notices = ()
+        mode = 'edge' if form.get('mode', [''])[0] == 'edge' else 'direct'
         try:
-            spec_export.save_state(self.spec_state, specification_keys(run.raw), run.grouping, approved)
+            spec_export.save_state(self.spec_state, specification_keys(run.raw), run.grouping, approved, mode)
         except (spec_export.ExportError, OSError):
             run.notices += ('Impossible de mémoriser le serveur localement.',)
-        return self.download_spec_run(run, approved)
+        return self.download_spec_run(run, approved, mode)
 
-    def download_spec_run(self, run, approved):
+    def download_spec_run(self, run, approved, mode='direct'):
         usable = {}
         for _, url, _ in run.links():
             download = alfresco_download_url(url)
@@ -1490,18 +1497,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.show_spec_run(run)
         notices = list(run.notices)
         successful = 0
-        for download, url in usable.items():
-            with tempfile.TemporaryDirectory(prefix='jira-spec-') as tmp:
-                path = Path(tmp) / 'document'
-                try:
-                    filename = spec_export.download(path, download, approved)
-                    outcomes = run.store(self.spec_root, url, path, filename)
-                    notices.extend(outcomes)
-                    successful += bool(outcomes) and all(not result.startswith('Classement impossible') for result in outcomes)
-                except (spec_export.ExportError, OSError) as exc:
-                    key = next(key for key, linked, _ in run.links() if linked == url)
-                    detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Écriture du fichier impossible.'
-                    notices.append(f'{key} : {detail}')
+        def keep(download, path, filename):
+            nonlocal successful
+            outcomes = run.store(self.spec_root, usable[download], path, filename)
+            notices.extend(outcomes)
+            successful += bool(outcomes) and all(not result.startswith('Classement impossible') for result in outcomes)
+
+        def failure(download, detail):
+            url = usable[download]
+            key = next(key for key, linked, _ in run.links() if linked == url)
+            notices.append(f'{key} : {detail}')
+
+        if mode == 'edge':
+            try:
+                for url, detail in spec_edge.fetch_batch(approved, list(usable), keep).items():
+                    failure(url, detail)
+            except (spec_export.ExportError, OSError) as exc:
+                notices.append(str(exc) if isinstance(exc, spec_export.ExportError) else 'Impossible d’utiliser le dossier local d’Edge.')
+        else:
+            for download in usable:
+                with tempfile.TemporaryDirectory(prefix='jira-spec-') as tmp:
+                    path = Path(tmp) / 'document'
+                    try:
+                        filename = spec_export.download(path, download, approved)
+                        keep(download, path, filename)
+                    except (spec_export.ExportError, OSError) as exc:
+                        detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Écriture du fichier impossible.'
+                        failure(download, detail)
         run.notices = (f'Lot : {successful} fichier(s) classé(s) ou déjà présent(s) sur {len(usable)}.', *notices)
         return self.show_spec_run(run)
 

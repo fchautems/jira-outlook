@@ -127,13 +127,19 @@ def valid_server(url) -> str:
     return url if parts.hostname else ''
 
 
-def save_state(path: Path, keys: list[str], grouping: str, server=None) -> None:
+def saved_download_mode(path: Path) -> str:
+    return 'edge' if state_payload(path).get('mode de téléchargement') == 'edge' else 'direct'
+
+
+def save_state(path: Path, keys: list[str], grouping: str, server=None, mode=None) -> None:
     if path.exists() or path.is_symlink():
         regular(path)
     server = approved_server(path) if server is None else valid_server(server)
     settings = {'tickets': keys, 'classement': valid_grouping(grouping)}
     if server:
         settings['serveur Alfresco'] = server
+        if (saved_download_mode(path) if mode is None else mode) == 'edge':
+            settings['mode de téléchargement'] = 'edge'
     atomic_json(path, settings)
 
 
@@ -188,8 +194,10 @@ def download(path: Path, url: str, approved: str) -> str:
         with requests.Session() as session:
             session.trust_env = False  # Aucun jeton Jira, .netrc, proxy ni cookie navigateur.
             with session.get(url, stream=True, allow_redirects=False, verify=True, timeout=(5, 15)) as res:
+                if res.status_code in (301, 302, 303, 307, 308, 401, 403):
+                    raise ExportError(f'Alfresco HTTP {res.status_code} : essaie « Télécharger le lot avec Edge ».')
                 if res.status_code != 200:
-                    raise ExportError(f'Alfresco HTTP {res.status_code} : utilise le navigateur puis Classe un fichier.')
+                    raise ExportError(f'Alfresco HTTP {res.status_code} : aucun fichier reçu.')
                 meta = Message()
                 meta['Content-Disposition'] = res.headers.get('Content-Disposition', '')
                 filename = meta.get_filename() or legacy_name

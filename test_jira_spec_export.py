@@ -197,6 +197,24 @@ class Storage(unittest.TestCase):
                     combined = post('/specifications', dict(search, download_server='https://docs.example.invalid'))
                     dl.assert_called_once()
                     self.assertIn('Déjà présent, références mises à jour', combined)
+                def fake_edge(site, urls, keep):
+                    self.assertEqual(site, 'https://docs.example.invalid')
+                    self.assertEqual(len(urls), 1)
+                    with tempfile.TemporaryDirectory() as temporary:
+                        path = Path(temporary) / 'file'
+                        path.write_bytes(b'PDF example')
+                        keep(urls[0], path, 'spec.pdf')
+                    return {}
+
+                with patch('jira_spec_edge.fetch_batch', side_effect=fake_edge) as edge, \
+                        patch('jira_spec_export.download') as direct:
+                    edge_page = post('/spec-batch', dict(params, nonce=Handler.spec_run.nonce, mode='edge'))
+                    self.assertIn('Rechercher et télécharger avec Edge', edge_page)
+                    self.assertIn('Lot : 1 fichier(s) classé(s) ou déjà présent(s) sur 1.', edge_page)
+                    post('/specifications', dict(search, download_server='https://docs.example.invalid'))
+                    self.assertEqual(edge.call_count, 2)
+                    direct.assert_not_called()
+
                 folder = Handler.spec_root / 'Release Mars'
                 self.assertEqual(list(folder.rglob('*.pdf')), [folder / 'Projet Alpha/P-1/spec.pdf'])
                 pointers = list((folder / 'Projet Alpha/P-2').glob('*renvoi*.txt'))
