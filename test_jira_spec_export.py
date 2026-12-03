@@ -168,7 +168,10 @@ class Storage(unittest.TestCase):
             try:
                 html = post('/specifications', {'csrf': Handler.csrf, 'tickets':'P-1 P-2', 'grouping':'nested'})
                 self.assertIn('Release Mars', html)
-                self.assertIn('<th>Titre</th><th>Description</th>', html)
+                self.assertIn('<th scope="col">Titre</th><th scope="col">Description</th>', html)
+                self.assertIn('class="shell spec-shell"', html)
+                self.assertIn('type="hidden" name="origin" value="https://docs.example.invalid"', html)
+                self.assertNotIn('>Rechercher et télécharger</button>', html)
                 self.assertIn('Titre P-1', html)
                 self.assertIn('Description &lt;privée&gt;', html)
                 self.assertIn('Télécharger et classer le lot', html)
@@ -180,6 +183,20 @@ class Storage(unittest.TestCase):
                     html = post('/spec-batch', params)
                     dl.assert_called_once()
                 self.assertIn('Enregistré : Release Mars/Projet Alpha/P-1/spec.pdf', html)
+                self.assertIn('Lot : 1 fichier(s) classé(s) ou déjà présent(s) sur 1.', html)
+                self.assertIn('>Rechercher et télécharger</button>', html)
+
+                # A plain search never downloads. The combined action uses only the
+                # exact server approved during the preceding batch.
+                search = {'csrf':Handler.csrf, 'tickets':'P-1 P-2', 'grouping':'nested'}
+                with patch('jira_spec_export.download', side_effect=fake_download) as dl:
+                    post('/specifications', search)
+                    invalid = post('/specifications', dict(search, download_server='https://another.example.invalid'))
+                    self.assertIn('Aucun fichier compatible sur le serveur mémorisé', invalid)
+                    dl.assert_not_called()
+                    combined = post('/specifications', dict(search, download_server='https://docs.example.invalid'))
+                    dl.assert_called_once()
+                    self.assertIn('Déjà présent, références mises à jour', combined)
                 folder = Handler.spec_root / 'Release Mars'
                 self.assertEqual(list(folder.rglob('*.pdf')), [folder / 'Projet Alpha/P-1/spec.pdf'])
                 pointers = list((folder / 'Projet Alpha/P-2').glob('*renvoi*.txt'))
@@ -207,6 +224,7 @@ class Storage(unittest.TestCase):
                     fresh = response.read().decode()
                 self.assertIn('>P-1\nP-2</textarea>', fresh)
                 self.assertIn('value="nested" selected', fresh)
+                self.assertIn('Serveur mémorisé : docs.example.invalid', fresh)
                 self.assertNotIn('Description &lt;privée&gt;', fresh)
             finally:
                 server.shutdown()

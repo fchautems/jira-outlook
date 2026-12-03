@@ -755,7 +755,27 @@ select{font:inherit;padding:12px;border:1px solid #b8c9d9;border-radius:10px;bac
 .num{text-align:right}.loading{position:fixed;inset:0;background:#fffffff2;display:none;align-items:center;justify-content:center;z-index:10;text-align:center}.loading.active{display:flex}.loading strong{font-size:24px}.mini{font-size:12px;color:#64778e}.info{background:#eaf4fa;padding:12px;border-radius:10px}
 .issues th button{border:0;background:transparent;color:inherit;padding:0;font:inherit;text-align:left;cursor:pointer}.issues th button:hover,.issues th button:focus{color:#145d83;text-decoration:underline}.issues th[aria-sort="ascending"] button:after{content:" ▲"}.issues th[aria-sort="descending"] button:after{content:" ▼"}.issues tr.processed{opacity:.65}.issues tr.processed:hover{background:inherit}
 .app-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}.app-tabs [aria-current=page]{background:#145d83;color:white}#spec-tickets{display:block;width:min(100%,900px);font:inherit;border:1px solid #b8c9d9;border-radius:10px;padding:12px;resize:vertical}.spec-links{overflow-wrap:anywhere}.spec-download{font-size:13px;padding:6px 12px;margin:2px 6px}
-.spec-table{min-width:760px;width:100%;border-collapse:collapse}.spec-table td,.spec-table th{vertical-align:top;padding:10px;overflow-wrap:anywhere;white-space:normal}.spec-table td:nth-child(3){min-width:180px}.spec-table td:last-child{min-width:240px}.spec-table p{margin:0}.spec-table ul{margin:0;padding-left:18px}.spec-table summary{cursor:pointer}.spec-table .spec-description{white-space:pre-wrap;margin-top:8px}
+.spec-shell{max-width:1720px}.spec-shell .tablewrap{overflow-x:visible}
+.spec-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}.spec-toolbar label{margin:0}
+.spec-target{display:block;margin:12px 0 0;overflow-wrap:anywhere}.spec-form-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:10px}
+.spec-batch-card{border:1px solid #b8d1e0;background:#f2f8fc;border-radius:13px;padding:16px;margin:16px 0}
+.spec-table{width:100%;table-layout:fixed;border-collapse:collapse}
+.spec-table thead th{background:#edf4fa;color:#3b5671;text-align:left}
+.spec-table td,.spec-table th{vertical-align:top;text-align:left;padding:14px 12px;border-bottom:1px solid #e3edf6;overflow-wrap:anywhere}
+.spec-table tbody th{font-size:14px}.spec-table td:nth-child(2){font-weight:600}
+.spec-table p{margin:0}.spec-table ul{margin:0;padding:0;list-style:none}.spec-table li+li{border-top:1px solid #e4edf3;margin-top:10px;padding-top:10px}
+.spec-table summary{cursor:pointer}.spec-table .spec-description{white-space:pre-wrap;margin-top:8px}
+.spec-doc-name{display:block;margin-bottom:6px}.spec-doc-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.spec-doc-actions .spec-download{margin:0}.spec-upload{margin-top:7px}.spec-upload input{max-width:100%}
+.spec-release-info strong{display:block}.spec-release-info span{color:#506983;font-size:14px}
+@media(max-width:900px){
+  .spec-table,.spec-table tbody{display:block}.spec-table colgroup{display:none}
+  .spec-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .spec-table tr{display:grid;grid-template-columns:minmax(85px,auto) minmax(0,1fr);gap:0 12px;margin-bottom:14px;padding:10px 12px;border:1px solid #dce8f1;border-radius:10px}
+  .spec-table td,.spec-table th{min-width:0;padding:7px 0;border:0}.spec-table td:nth-child(n+3){grid-column:1 / -1}
+  .spec-table td[data-label]::before{content:attr(data-label);display:block;font-weight:650;font-size:12px;color:#506983;margin-bottom:3px}
+  .spec-table td.spec-release-info{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
+}
 @media(max-width:650px){.shell{margin:18px auto}.card{padding:20px}.grid{grid-template-columns:1fr}form.row{flex-direction:column}}
 '''
 
@@ -992,7 +1012,7 @@ class SpecificationRun:
         return notices
 
 
-def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None, grouping='nested') -> bytes:
+def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None, grouping='nested', server='') -> bytes:
     esc = html.escape
     output = ''
     grouping = run.grouping if run else grouping
@@ -1007,19 +1027,32 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
                        'Pour les autres tickets, un renvoi indique où le retrouver. '
                        'L’index de la release conserve tous les tickets liés.</p>')
-            options = ''.join(f'<option value="{esc(site, quote=True)}">{esc(site)}</option>' for site in run.origins())
-            if options:
-                output += (f'<form class="actions" method="post" action="/spec-batch">{hidden}'
-                           '<label for="spec-origin">Serveur Alfresco du lot</label><select id="spec-origin" name="origin" required>'
-                           f'<option value="">Choisir le serveur</option>{options}</select>'
-                           '<button>Télécharger et classer le lot</button></form>'
-                           '<p class="mini">Ce bouton ne reprend pas la connexion de ton navigateur. '
-                           'Si Alfresco exige cette connexion, télécharge le fichier puis utilise « Classer un fichier ».</p>')
+            sites = run.origins()
+            if sites:
+                if len(sites) == 1:
+                    target = sites[0]
+                    origin_control = (f'<input type="hidden" name="origin" value="{esc(target)}">'
+                                      f'<span>Depuis <strong>{esc(urlsplit(target).netloc)}</strong></span>')
+                else:
+                    options = ''.join(
+                        f'<option value="{esc(site)}"{" selected" if site == server else ""}>{esc(site)}</option>'
+                        for site in sites)
+                    origin_control = ('<label for="spec-origin">Serveur des documents</label>'
+                                      '<select id="spec-origin" name="origin" required>'
+                                      f'<option value="">Choisir le serveur</option>{options}</select>')
+                output += (f'<div class="spec-batch-card"><form class="spec-toolbar" method="post" action="/spec-batch">{hidden}'
+                           f'{origin_control}<button>Télécharger et classer le lot</button></form>'
+                           '<p class="mini">Le serveur choisi est mémorisé pour la prochaine recherche. '
+                           'Si la connexion du navigateur est nécessaire, télécharge depuis la ligne du ticket.</p></div>')
+            else:
+                output += '<p class="info">Ce lot ne contient pas de lien téléchargeable automatiquement. Ouvre les liens dans le tableau.</p>'
         if run and run.notices:
             output += '<ul class="info">' + ''.join(f'<li>{esc(n)}</li>' for n in run.notices) + '</ul>'
-        output += ('<div class="tablewrap"><table class="spec-table"><thead><tr>'
-                   '<th>Ticket</th><th>Titre</th><th>Description</th><th>Projet</th><th>Release</th>'
-                   '<th>Spécifications</th></tr></thead><tbody>')
+        output += ('<div class="tablewrap"><table class="spec-table" role="table">'
+                   '<colgroup><col style="width:9%"><col style="width:23%"><col style="width:32%">'
+                   '<col style="width:13%"><col style="width:23%"></colgroup><thead><tr>'
+                   '<th scope="col">Ticket</th><th scope="col">Titre</th><th scope="col">Description</th>'
+                   '<th scope="col">Projet / Release</th><th scope="col">Spécifications</th></tr></thead><tbody>')
         for key, links, failure in results:
             browse = f'{base}/browse/{quote(key)}' if base else ''
             ref = (f'<a href="{esc(browse, quote=True)}" target="_blank" rel="noopener noreferrer">{esc(key)}</a>'
@@ -1040,41 +1073,44 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                 description_cell = esc(description) or '—'
             title = esc(metadata.title) or '—'
             output += (f'<tr><th scope="row">{ref}</th><td>{title}</td>'
-                       f'<td>{description_cell}</td><td>{esc(project_label)}</td>'
-                       f'<td>{esc(release_label)}</td><td>')
+                       f'<td data-label="Description">{description_cell}</td>'
+                       f'<td class="spec-release-info" data-label="Projet / Release"><strong>{esc(project_label)}</strong> '
+                       f'<span>{esc(release_label)}</span></td><td data-label="Spécifications">')
             if failure:
                 output += f'<p class="alert">{esc(failure)}</p>'
             elif not links:
                 output += '<p>Aucun lien Alfresco trouvé dans les commentaires accessibles.</p>'
             else:
                 output += '<ul class="spec-links">'
-                for url, comment in links:
+                for number, (url, comment) in enumerate(links, 1):
                     anchor = ''
                     if browse and comment:
                         src = f'{browse}?focusedCommentId={comment}#comment-{comment}'
                         anchor = (f' <a class="mini" href="{esc(src, quote=True)}" target="_blank" '
                                   'rel="noopener noreferrer">Voir le commentaire</a>')
                     display = urlsplit(url)
-                    label = spec_export.legacy_filename(display.path) or (display.netloc + display.path)
-                    if display.fragment.startswith('/preview/s/'):
-                        label += '#' + display.fragment.partition('?')[0]
+                    label = spec_export.legacy_filename(display.path) or f'Ouvrir le document {number}'
+                    site_label = display.hostname or ''
                     transfer = alfresco_download_url(url)
                     download = (f' <a class="button quiet spec-download" href="{esc(transfer, quote=True)}" '
                                 'target="_blank" rel="noopener noreferrer">Télécharger</a>') if transfer else ''
                     manual = ''
                     if run:
-                        manual = (f'<details><summary>Classer un fichier déjà téléchargé</summary>'
+                        manual = (f'<details class="spec-upload"><summary>Classer un fichier déjà téléchargé</summary>'
                                   f'<form method="post" action="/spec-import" enctype="multipart/form-data">{hidden}'
                                   f'<input type="hidden" name="index" value="{link_index}">'
                                   f'<input type="file" name="document" aria-label="Fichier pour {esc(key)}" required> '
                                   '<button class="quiet">Classer ce fichier</button></form></details>')
                     link_index += 1
-                    output += (f'<li><a href="{esc(url, quote=True)}" target="_blank" '
-                               f'rel="noopener noreferrer">{esc(label)}</a>{download}{anchor}{manual}</li>')
+                    output += (f'<li><a class="spec-doc-name" href="{esc(url, quote=True)}" target="_blank" '
+                               f'rel="noopener noreferrer" title="{esc(site_label)}">{esc(label)}</a>'
+                               f'<div class="spec-doc-actions">{download}{anchor}</div>{manual}</li>')
                 output += '</ul>'
             output += '</td></tr>'
         output += '</tbody></table></div></section>'
     alert = f'<p class="alert">{esc(error)}</p>' if error else ''
+    download_search = (f'<button type="submit" name="download_server" value="{esc(server)}">Rechercher et télécharger</button>'
+                       f'<span class="mini">Serveur mémorisé : {esc(urlsplit(server).netloc)}</span>') if server else ''
     form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
             f'Aucune modification dans Jira ou Outlook. Le bouton Télécharger utilise ton accès Alfresco. '
             f'Si le téléchargement direct ne répond pas, ouvre le lien d’origine.</p>{alert}'
@@ -1088,7 +1124,9 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             f'<option value="nested"{" selected" if grouping == "nested" else ""}>Par projet puis par ticket</option>'
             f'<option value="project"{" selected" if grouping == "project" else ""}>Par projet</option>'
             f'<option value="ticket"{" selected" if grouping == "ticket" else ""}>Par ticket</option>'
-            '</select> <button>Rechercher les liens Alfresco</button></form></section>')
+            '</select>'
+            f'<div class="spec-form-actions"><button type="submit" class="quiet">Rechercher les liens Alfresco</button>{download_search}</div>'
+            '</form></section>')
     return render(form + output, menu, active='specs')
 
 
@@ -1096,7 +1134,8 @@ def render(content: str, header_menu: str = '', active='table') -> bytes:
     right = f'<div class="header-tools"><span class="tag">Analyse locale</span>{header_menu}</div>'
     nav = ''.join(f'<a href="{href}" class="button quiet"{" aria-current=page" if active == tab else ""}>{label}</a>'
                   for tab, href, label in (('table', '/table', 'Tableau Jira'), ('specs', '/specifications', 'Spécifications')))
-    doc = f'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jira · Outlook</title><style>{CSS}</style><script src="/app.js" defer></script></head><body><main class="shell"><header><span class="brand">JIRA · OUTLOOK</span>{right}</header><nav class="app-tabs" aria-label="Sections">{nav}</nav>{content}<small>Interface locale sur cet ordinateur</small></main><div id="busy" class="loading"><div><strong>Traitement en cours…</strong><p>La page affichera le résultat à la fin. <span id="seconds">0 s</span></p></div></div></body></html>'''
+    shell = 'shell spec-shell' if active == 'specs' else 'shell'
+    doc = f'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jira · Outlook</title><style>{CSS}</style><script src="/app.js" defer></script></head><body><main class="{shell}"><header><span class="brand">JIRA · OUTLOOK</span>{right}</header><nav class="app-tabs" aria-label="Sections">{nav}</nav>{content}<small>Interface locale sur cet ordinateur</small></main><div id="busy" class="loading"><div><strong>Traitement en cours…</strong><p>La page affichera le résultat à la fin. <span id="seconds">0 s</span></p></div></div></body></html>'''
     return doc.encode('utf-8')
 
 
@@ -1321,7 +1360,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.response(home('Adresse non autorisée.'), 403)
         if self.path == '/specifications':
             previous, grouping = spec_export.load_state(self.spec_state)
-            return self.response(specifications_page(self.csrf, previous, menu=self.specifications_menu(), grouping=grouping))
+            return self.response(specifications_page(self.csrf, previous, menu=self.specifications_menu(), grouping=grouping,
+                                                      server=spec_export.approved_server(self.spec_state)))
         if self.path in ('/', '/analyze'):
             if self.path == '/analyze' or not type(self).overview or time.monotonic()-type(self).overview[2] >= 1800:
                 try:
@@ -1407,12 +1447,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.response(specifications_page(self.csrf, raw[:24000], error=str(exc), menu=menu), 400)
         except Exception:
             return self.response(specifications_page(self.csrf, raw, error='Recherche impossible. Vérifie la connexion Jira.', menu=menu), 500)
-        return self.show_spec_run(type(self).spec_run, menu=menu)
+        run = type(self).spec_run
+        requested = form.get('download_server', [''])[0]
+        if requested:
+            approved = spec_export.approved_server(self.spec_state)
+            if approved == requested and approved in run.origins():
+                return self.download_spec_run(run, approved)
+            run.notices += ('Aucun fichier compatible sur le serveur mémorisé. Vérifie les résultats avant de lancer le lot.',)
+        return self.show_spec_run(run, menu=menu)
 
     def show_spec_run(self, run, menu=None):
         return self.response(specifications_page(self.csrf, run.raw, run.results, run.base,
                                                   menu=menu if menu is not None else self.specifications_menu(),
-                                                  run=run, root=self.spec_root))
+                                                  run=run, root=self.spec_root, server=spec_export.approved_server(self.spec_state)))
 
     def authorized_spec_run(self, csrf, nonce):
         run = type(self).spec_run
@@ -1425,6 +1472,14 @@ class Handler(BaseHTTPRequestHandler):
         approved = form.get('origin', [''])[0]
         if approved not in run.origins():
             raise SafetyError('Choisis un serveur Alfresco proposé dans les résultats.')
+        run.notices = ()
+        try:
+            spec_export.save_state(self.spec_state, specification_keys(run.raw), run.grouping, approved)
+        except (spec_export.ExportError, OSError):
+            run.notices += ('Impossible de mémoriser le serveur localement.',)
+        return self.download_spec_run(run, approved)
+
+    def download_spec_run(self, run, approved):
         usable = {}
         for _, url, _ in run.links():
             download = alfresco_download_url(url)
@@ -1433,18 +1488,21 @@ class Handler(BaseHTTPRequestHandler):
         if len(usable) > spec_export.MAX_BATCH:
             run.notices = (f'Ce lot dépasse {spec_export.MAX_BATCH} fichiers uniques. Relance avec une liste plus courte.',)
             return self.show_spec_run(run)
-        notices = []
+        notices = list(run.notices)
+        successful = 0
         for download, url in usable.items():
             with tempfile.TemporaryDirectory(prefix='jira-spec-') as tmp:
                 path = Path(tmp) / 'document'
                 try:
                     filename = spec_export.download(path, download, approved)
-                    notices.extend(run.store(self.spec_root, url, path, filename))
+                    outcomes = run.store(self.spec_root, url, path, filename)
+                    notices.extend(outcomes)
+                    successful += bool(outcomes) and all(not result.startswith('Classement impossible') for result in outcomes)
                 except (spec_export.ExportError, OSError) as exc:
                     key = next(key for key, linked, _ in run.links() if linked == url)
                     detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Écriture du fichier impossible.'
                     notices.append(f'{key} : {detail}')
-        run.notices = tuple(notices)
+        run.notices = (f'Lot : {successful} fichier(s) classé(s) ou déjà présent(s) sur {len(usable)}.', *notices)
         return self.show_spec_run(run)
 
     def spec_import(self):

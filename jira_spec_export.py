@@ -91,25 +91,50 @@ def valid_grouping(value: str) -> str:
     return value if value in ('nested', 'project', 'ticket') else 'nested'
 
 
-def load_state(path: Path) -> tuple[str, str]:
+def state_payload(path: Path) -> dict:
     try:
         regular(path)
         if path.stat().st_size > 32768:
-            raise ValueError
+            return {}
         data = json.loads(path.read_text(encoding='utf-8'))
-        keys = data['tickets']
-        if not isinstance(keys, list) or any(not isinstance(k, str) or
-                not re.fullmatch(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', k) for k in keys):
-            raise ValueError
-        return '\n'.join(keys[:200]), valid_grouping(data.get('classement', ''))
-    except (OSError, KeyError, TypeError, ValueError):
-        return '', 'nested'
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def save_state(path: Path, keys: list[str], grouping: str) -> None:
+def load_state(path: Path) -> tuple[str, str]:
+    data = state_payload(path)
+    keys = data.get('tickets', [])
+    if not isinstance(keys, list) or any(not isinstance(k, str) or
+            not re.fullmatch(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', k) for k in keys):
+        keys = []
+    return '\n'.join(keys[:200]), valid_grouping(data.get('classement', ''))
+
+
+def approved_server(path: Path) -> str:
+    url = state_payload(path).get('serveur Alfresco', '')
+    return valid_server(url)
+
+
+def valid_server(url) -> str:
+    if not isinstance(url, str) or not re.fullmatch(r'https://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?', url):
+        return ''
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return ''
+    return url if parts.hostname else ''
+
+
+def save_state(path: Path, keys: list[str], grouping: str, server=None) -> None:
     if path.exists() or path.is_symlink():
         regular(path)
-    atomic_json(path, {'tickets': keys, 'classement': valid_grouping(grouping)})
+    server = approved_server(path) if server is None else valid_server(server)
+    settings = {'tickets': keys, 'classement': valid_grouping(grouping)}
+    if server:
+        settings['serveur Alfresco'] = server
+    atomic_json(path, settings)
 
 
 def atomic_json(path: Path, data: dict):
