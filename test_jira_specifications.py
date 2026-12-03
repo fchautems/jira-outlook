@@ -26,6 +26,15 @@ class SpecificationTests(unittest.TestCase):
                'https://alfresco.example.invalid@evil.invalid/bogus')
         self.assertEqual(web.alfresco_links(raw), [a, b])
 
+    def test_quick_share_and_digital_workspace_on_neutral_hosts(self):
+        quick = 'https://docs.example.invalid/share/s/sample-1'
+        workspace = 'https://workspace.example.invalid/adw/#/preview/s/sample-2?mode=read'
+        raw = (f'[{quick}] {workspace} '
+               'https://other.example.invalid/share/s/ '
+               'https://other.example.invalid/#/preview/sample '
+               'https://other.example.invalid/?next=/share/s/sample')
+        self.assertEqual(web.alfresco_links(raw), [quick, workspace])
+
     def test_structured_jira_comment(self):
         url = 'https://docs-alfresco.example.invalid/s/x'
         body = {'type': 'doc', 'content': [{'type': 'paragraph', 'content': [

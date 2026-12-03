@@ -26,7 +26,7 @@ Le statut, l’assignation, les composants, les commentaires et la version cibl�
 
 Colle jusqu’à 200 numéros ou liens Jira (espaces, virgules ou retours à la ligne), puis clique sur **Rechercher les liens Alfresco**. L’outil lit toutes les pages de commentaires accessibles avec la clé Jira déjà configurée. Il regroupe les liens trouvés par ticket, sans doublon dans un même ticket, et indique les tickets sans résultat ou en erreur.
 
-Un lien ouvre le document dans ton navigateur, avec tes droits Alfresco habituels. **Voir le commentaire** renvoie au commentaire source lorsque Jira fournit son identifiant. L’outil ne télécharge aucun document et ne modifie ni Jira ni Outlook. Il reconnaît les liens contenant Alfresco dans le nom d’hôte ou les chemins habituels /alfresco et /share/page.
+Un lien ouvre le document dans ton navigateur, avec tes droits Alfresco habituels. **Voir le commentaire** renvoie au commentaire source lorsque Jira fournit son identifiant. L’outil ne télécharge aucun document et ne modifie ni Jira ni Outlook. Il reconnaît les liens contenant Alfresco dans le nom d’hôte ou les chemins habituels /alfresco et /share/page, ainsi que les liens de partage rapide /share/s/ et Digital Workspace #/preview/s/.
 
 ## Vérifications
 

@@ -806,8 +806,12 @@ def alfresco_links(body) -> list[str]:
             path = unquote(part.path).casefold()
             if not host or part.username is not None or part.password is not None:
                 continue
+            # Quick Share links may use a host with no "alfresco" label.
+            quick_share = re.search(r'/share/s/[^/?]+(?:/)?$', path)
+            workspace_share = re.match(r'^/preview/s/[^/?]+(?:/|[?]|$)', unquote(part.fragment), re.I)
             if (not re.search(r'(^|[.-])alfresco([.-]|$)', host, re.I)
-                    and not re.search(r'/(alfresco(?:-service)?(?:/|$)|share/page(?:/|$))', path)):
+                    and not re.search(r'/(alfresco(?:-service)?(?:/|$)|share/page(?:/|$))', path)
+                    and not quick_share and not workspace_share):
                 continue
             key = (part.scheme.lower(), host.lower(), port, part.path, part.query, part.fragment)
             links.setdefault(key, url)
