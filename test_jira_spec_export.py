@@ -1,0 +1,157 @@
+import sys
+import json
+import tempfile
+import threading
+import unittest
+from http.server import HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from unittest.mock import MagicMock, patch
+
+import jira_spec_export as export
+import jira_web as web
+
+
+class Storage(unittest.TestCase):
+    def test_same_content_different_names_and_groups_keeps_all_refs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'Spécifications'
+            file = base / 'download'
+            file.write_bytes(b'example')
+            first = export.store(root, 'Release 1.4', 'P-7', file, 'spec.pdf', [{'ticket':'P-7'}])
+            second = export.store(root, 'Release 1.4', 'P-8', file, 'another.pdf', [{'ticket':'P-8'}])
+            self.assertEqual(first, ('Release 1.4/P-7/spec.pdf', True))
+            self.assertEqual(second, (first[0], False))
+            self.assertEqual(list(root.rglob('*.pdf')), [root / first[0]])
+            index = root / 'Release 1.4' / 'Index des spécifications.json'
+            data = json.loads(index.read_text(encoding='utf-8'))
+            self.assertEqual(next(iter(data['documents'].values()))['sources'],
+                             [{'ticket':'P-7'}, {'ticket':'P-8'}])
+
+    def test_same_name_different_content_no_overwrite_and_release_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'Spécifications'
+            file = base / 'download'
+            file.write_bytes(b'version1')
+            prev, _ = export.store(root, 'R/2', 'X', file, '../../spec.pdf', [])
+            file.write_bytes(b'version2')
+            new, _ = export.store(root, 'R/2', 'X', file, 'spec.pdf', [])
+            self.assertTrue(new.endswith('/spec (2).pdf'))
+            self.assertEqual((root / prev).read_bytes(), b'version1')
+            self.assertEqual((root / new).read_bytes(), b'version2')
+            missing, _ = export.store(root, '', 'X', file, 'spec.pdf', [])
+            self.assertEqual(missing, 'Sans release Jira/X/spec.pdf')
+            self.assertNotEqual(export.release_folder('..'), export.release_folder('.'))
+            with self.assertRaises(export.ExportError):
+                export.store(root, 'R', 'X', file, 'unknown.cmd', [])
+
+    def test_transfer_requires_exact_origin_and_refuses_redirection(self):
+        url = 'https://docs.example.invalid' + web.ALFRESCO_CONTENT_API + '/shared-links/public1/content?attachment=true'
+        session = MagicMock()
+        requests = SimpleNamespace(Session=session, RequestException=OSError)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, requests=requests):
+            f = Path(tmp) / 'temp'
+            with self.assertRaises(export.ExportError):
+                export.download(f, url, 'https://other.example.invalid')
+            session.assert_not_called()
+            client = session.return_value.__enter__.return_value
+            result = client.get.return_value.__enter__.return_value
+            result.status_code = 302
+            with self.assertRaisesRegex(export.ExportError, '302'):
+                export.download(f, url, 'https://docs.example.invalid')
+            self.assertFalse(f.exists())
+            client.get.assert_called_once_with(url, stream=True, allow_redirects=False, verify=True, timeout=(5, 15))
+            self.assertFalse(client.trust_env)
+            result.status_code = 200
+            result.headers = {'Content-Disposition': "attachment; filename*=UTF-8''Sp%C3%A9cification.pdf",
+                              'Content-Type': 'application/pdf'}
+            result.iter_content.return_value = [b'%PDF-fake']
+            self.assertEqual(export.download(f, url, 'https://docs.example.invalid'), 'Spécification.pdf')
+            self.assertEqual(f.read_bytes(), b'%PDF-fake')
+
+    def test_target_release_priority_and_fallback(self):
+        class Client(web.JiraClient):
+            def __init__(self):
+                pass
+            def target_field(self):
+                return 'customfield_212'
+            def get(self, path, params):
+                self.seen = path, params
+                return {'key':'P-7', 'fields':self.fields}
+        client = Client()
+        client.fields = {'project': {'key':'APP'}, 'customfield_212': [{'value':'Mars'}, {'name':'Mars'}],
+                         'fixVersions': [{'name':'Avril'}], 'versions': [{'name':'Février'}]}
+        self.assertEqual(client.specification_metadata('P-7'), ('APP', ('Mars',)))
+        del client.fields['customfield_212']
+        self.assertEqual(client.specification_metadata('P-7'), ('APP', ('Avril',)))
+        del client.fields['fixVersions']
+        self.assertEqual(client.specification_metadata('P-7'), ('APP', ()))
+        self.assertEqual(client.seen, ('/rest/api/2/issue/P-7', {'fields':'project,fixVersions,customfield_212'}))
+
+    def test_local_http_search_batch_and_manual_upload(self):
+        class Client:
+            url = 'https://jira.example.invalid'
+            def comments(self, key, *, allow_structured):
+                if key == 'P-1':
+                    return [{'id':'12','body':'https://docs.example.invalid/share/s/abc'}]
+                return [{'id':'13','body':'https://docs.example.invalid/adw/#/preview/s/abc'},
+                        {'id':'14','body':'https://alfresco.example.invalid/unsupported'}]
+            def specification_metadata(self, key):
+                return 'P', ('Release Mars',)
+        class Handler(web.Handler):
+            pilot = web.Pilot(jira_factory=Client, outlook_factory=lambda: self.fail('Outlook touched'))
+
+        with tempfile.TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Handler) as server:
+            Handler.spec_root = Path(tmp) / 'Spécifications'
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            base = f'http://127.0.0.1:{server.server_port}'
+            def post(path, fields):
+                with urlopen(Request(base + path, data=urlencode(fields).encode()), timeout=5) as response:
+                    return response.read().decode()
+            def fake_download(file, url, site):
+                file.write_bytes(b'PDF example')
+                return 'spec.pdf'
+            try:
+                html = post('/specifications', {'csrf': Handler.csrf, 'tickets':'P-1 P-2', 'grouping':'ticket'})
+                self.assertIn('Release Mars', html)
+                self.assertIn('Télécharger et classer le lot', html)
+                params = {'csrf': Handler.csrf, 'nonce':Handler.spec_run.nonce, 'origin':'https://docs.example.invalid'}
+                with patch('jira_spec_export.download', side_effect=fake_download) as dl:
+                    with self.assertRaises(HTTPError):
+                        post('/spec-batch', dict(params, origin='https://other.example.invalid'))
+                    dl.assert_not_called()
+                    html = post('/spec-batch', params)
+                    dl.assert_called_once()
+                self.assertIn('Enregistré : Release Mars/P-1/spec.pdf', html)
+                folder = Handler.spec_root / 'Release Mars'
+                self.assertEqual(list(folder.glob('*/*.pdf')), [folder / 'P-1/spec.pdf'])
+
+                boundary = b'--TEST_SPECS'
+                body = []
+                for name, val in (('csrf', Handler.csrf), ('nonce',Handler.spec_run.nonce), ('index','2')):
+                    body.extend([boundary, f'Content-Disposition: form-data; name="{name}"'.encode(), b'', val.encode()])
+                binary = b'PK\x03\x04\x80\x00\x0a\x0d\xff'
+                body.extend([boundary, 'Content-Disposition: form-data; name="document"; filename="observé.docx"'.encode(),
+                             b'Content-Type: application/octet-stream', b'', binary, boundary + b'--', b''])
+                request = Request(base + '/spec-import', data=b'\r\n'.join(body), headers={
+                    'Content-Type': 'multipart/form-data; boundary=TEST_SPECS'})
+                with urlopen(request, timeout=5) as response:
+                    result = response.read().decode()
+                self.assertIn('P-2/observé.docx', result)
+                self.assertEqual((folder / 'P-2/observé.docx').read_bytes(), binary)
+                info = json.loads((folder / 'Index des spécifications.json').read_text(encoding='utf-8'))
+                pdf = next(d for d in info['documents'].values() if d['fichier'].endswith('.pdf'))
+                self.assertEqual({r['ticket'] for r in pdf['sources']}, {'P-1','P-2'})
+            finally:
+                server.shutdown()
+                worker.join(3)
+
+
+if __name__ == '__main__':
+    unittest.main()

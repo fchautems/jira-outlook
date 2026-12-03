@@ -9,11 +9,14 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -21,6 +24,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 from jira_outlook_v8 import (Config, Executor, Mail, OutlookAccess, SafetyError,
                              latest, mail_keys, norm, ticket_of, metadata_check)
+
+import jira_spec_export as spec_export
 
 BASE = Path(__file__).resolve().parent
 KEY = re.compile(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', re.I)
@@ -230,6 +235,20 @@ class JiraClient:
         except Exception:
             self._target_field = None
         return self._target_field
+
+    def specification_metadata(self, key: str) -> tuple[str, tuple[str, ...]]:
+        target = self.target_field()
+        fields_param = 'project,fixVersions' + (',' + target if target else '')
+        issue = self.get(f'/rest/api/2/issue/{quote(key)}', {'fields': fields_param})
+        if str(issue.get('key', '')).upper() != key or not isinstance(issue.get('fields'), dict):
+            raise SafetyError('Métadonnées de release Jira indisponibles.')
+        fields = issue['fields']
+        raw_project = fields.get('project')
+        project = raw_project.get('key') if isinstance(raw_project, dict) else None
+        if not isinstance(project, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', project):
+            project = key.rsplit('-', 1)[0]
+        releases = spec_export.names(fields.get(target)) or spec_export.names(fields.get('fixVersions'))
+        return project.upper(), releases
 
     def facts(self, key: str, full: bool = False) -> JiraFacts:
         if self._me is None:
@@ -870,17 +889,87 @@ def alfresco_download_url(url: str) -> str | None:
     return urlunsplit((part.scheme, part.netloc, endpoint, 'attachment=true', ''))
 
 
-def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='') -> bytes:
+@dataclass
+class SpecificationRun:
+    nonce: str
+    raw: str
+    base: str
+    results: list
+    metadata: dict
+    grouping: str
+    created: float
+    notices: tuple[str, ...] = ()
+
+    def links(self):
+        for key, links, _ in self.results:
+            for url, comment in links:
+                yield key, url, comment
+
+    def origins(self):
+        return sorted({spec_export.origin(download) for _, url, _ in self.links()
+                       if (download := alfresco_download_url(url))})
+
+    def file_targets(self, url):
+        targets = {}
+        identity = alfresco_download_url(url) or url
+        for key, linked, comment in self.links():
+            if (alfresco_download_url(linked) or linked) != identity:
+                continue
+            project, releases, _ = self.metadata[key]
+            group = project if self.grouping == 'project' else key
+            for release in releases or ('',):
+                targets.setdefault(release, []).append({
+                    'ticket': key, 'projet Jira': project, 'commentaire': comment, 'dossier attendu': group,
+                })
+        return targets
+
+    def store(self, root, url, path, filename):
+        notices = []
+        for release, refs in self.file_targets(url).items():
+            try:
+                dest, created = spec_export.store(root, release, refs[0]['dossier attendu'], path, filename, refs)
+                notices.append(('Enregistré : ' if created else 'Déjà présent, références mises à jour : ') + dest)
+            except (spec_export.ExportError, OSError) as exc:
+                detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Vérifie le dossier et son index.'
+                notices.append(f'Classement impossible pour {release or "Sans release Jira"} : {detail}')
+        return notices
+
+
+def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None) -> bytes:
     esc = html.escape
     output = ''
+    grouping = run.grouping if run else 'project'
+    hidden = (f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+              f'<input type="hidden" name="nonce" value="{esc(run.nonce)}">') if run else ''
+    link_index = 0
     if results is not None:
         total = sum(len(links) for _, links, _ in results)
         output = f'<section class="card"><h2>{total} lien(s) sur {len(results)} ticket(s)</h2>'
+        if run and total:
+            output += f'<p>Dossier local : <code>{esc(str(root))}</code></p>'
+            output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
+                       'L’index de la release conserve tous les tickets liés. Sans version Jira : « Sans release Jira ».</p>')
+            options = ''.join(f'<option value="{esc(site, quote=True)}">{esc(site)}</option>' for site in run.origins())
+            if options:
+                output += (f'<form class="actions" method="post" action="/spec-batch">{hidden}'
+                           '<label for="spec-origin">Serveur Alfresco du lot</label><select id="spec-origin" name="origin" required>'
+                           f'<option value="">Choisir le serveur</option>{options}</select>'
+                           '<button>Télécharger et classer le lot</button></form>'
+                           '<p class="mini">Ce bouton ne reprend pas la connexion de ton navigateur. '
+                           'Si Alfresco exige cette connexion, télécharge le fichier puis utilise « Classer un fichier ».</p>')
+            if run.notices:
+                output += '<ul class="info">' + ''.join(f'<li>{esc(n)}</li>' for n in run.notices) + '</ul>'
         for key, links, failure in results:
             browse = f'{base}/browse/{quote(key)}' if base else ''
             ref = (f'<a href="{esc(browse, quote=True)}" target="_blank" rel="noopener noreferrer">{esc(key)}</a>'
                    if browse else esc(key))
             output += f'<article class="ticket"><h3>{ref}</h3>'
+            if run:
+                project, releases, unknown = run.metadata[key]
+                release_label = ', '.join(releases) if releases else 'Sans release Jira'
+                if unknown:
+                    release_label += ' (lecture des métadonnées impossible)'
+                output += f'<p class="mini">Projet : {esc(project)} · Release : {esc(release_label)}</p>'
             if failure:
                 output += f'<p class="alert">{esc(failure)}</p>'
             elif not links:
@@ -900,8 +989,16 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                     transfer = alfresco_download_url(url)
                     download = (f' <a class="button quiet spec-download" href="{esc(transfer, quote=True)}" '
                                 'target="_blank" rel="noopener noreferrer">Télécharger</a>') if transfer else ''
+                    manual = ''
+                    if run:
+                        manual = (f'<details><summary>Classer un fichier déjà téléchargé</summary>'
+                                  f'<form method="post" action="/spec-import" enctype="multipart/form-data">{hidden}'
+                                  f'<input type="hidden" name="index" value="{link_index}">'
+                                  f'<input type="file" name="document" aria-label="Fichier pour {esc(key)}" required> '
+                                  '<button class="quiet">Classer ce fichier</button></form></details>')
+                    link_index += 1
                     output += (f'<li><a href="{esc(url, quote=True)}" target="_blank" '
-                               f'rel="noopener noreferrer">{esc(label)}</a>{download}{anchor}</li>')
+                               f'rel="noopener noreferrer">{esc(label)}</a>{download}{anchor}{manual}</li>')
                 output += '</ul>'
             output += '</article>'
         output += '</section>'
@@ -914,7 +1011,11 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             '<label for="spec-tickets">Tickets Jira</label><textarea id="spec-tickets" name="tickets" rows="5" '
             f'maxlength="24000" placeholder="ABC-123, ABC-456" required>{esc(raw)}</textarea>'
             '<p class="mini">Colle les numéros ou liens Jira, séparés par des retours à la ligne, des espaces ou des virgules.</p>'
-            '<button>Rechercher les liens Alfresco</button></form></section>')
+            '<label for="spec-grouping">Sous-dossiers</label>'
+            '<select id="spec-grouping" name="grouping">'
+            f'<option value="project"{" selected" if grouping == "project" else ""}>Par projet Jira</option>'
+            f'<option value="ticket"{" selected" if grouping == "ticket" else ""}>Par ticket Jira</option>'
+            '</select> <button>Rechercher les liens Alfresco</button></form></section>')
     return render(form + output, menu, active='specs')
 
 
@@ -1111,6 +1212,8 @@ class Handler(BaseHTTPRequestHandler):
     result_page = None
     undo_pending = None
     csrf = secrets.token_urlsafe(32)
+    spec_run = None
+    spec_root = BASE / 'Spécifications'
 
     def log_message(self, fmt, *args):
         # Pas de contenu des tickets ou du jeton dans les logs HTTP.
@@ -1211,23 +1314,112 @@ class Handler(BaseHTTPRequestHandler):
             keys = specification_keys(raw)
             client = self.pilot.client()
             results = specification_results(client, keys)
+            metadata = {}
+            for key, links, _ in results:
+                project = key.rsplit('-', 1)[0]
+                try:
+                    metadata[key] = (*client.specification_metadata(key), False) if links else (project, (), False)
+                except (SafetyError, AttributeError):
+                    metadata[key] = (project, (), True)
+            grouping = 'ticket' if form.get('grouping', [''])[0] == 'ticket' else 'project'
+            type(self).spec_run = SpecificationRun(secrets.token_urlsafe(24), raw, getattr(client, 'url', ''),
+                                                   results, metadata, grouping, time.monotonic())
         except SafetyError as exc:
             return self.response(specifications_page(self.csrf, raw[:24000], error=str(exc), menu=menu), 400)
         except Exception:
             return self.response(specifications_page(self.csrf, raw, error='Recherche impossible. Vérifie la connexion Jira.', menu=menu), 500)
-        return self.response(specifications_page(self.csrf, raw, results, getattr(client, 'url', ''), menu=menu))
+        return self.show_spec_run(type(self).spec_run, menu=menu)
+
+    def show_spec_run(self, run, menu=None):
+        return self.response(specifications_page(self.csrf, run.raw, run.results, run.base,
+                                                  menu=menu if menu is not None else self.specifications_menu(),
+                                                  run=run, root=self.spec_root))
+
+    def authorized_spec_run(self, csrf, nonce):
+        run = type(self).spec_run
+        if (csrf != self.csrf or not run or nonce != run.nonce or time.monotonic() - run.created >= 3600):
+            raise SafetyError('Recherche expirée ou formulaire invalide. Relance la recherche.')
+        return run
+
+    def spec_batch(self, form):
+        run = self.authorized_spec_run(form.get('csrf', [''])[0], form.get('nonce', [''])[0])
+        approved = form.get('origin', [''])[0]
+        if approved not in run.origins():
+            raise SafetyError('Choisis un serveur Alfresco proposé dans les résultats.')
+        usable = {}
+        for _, url, _ in run.links():
+            download = alfresco_download_url(url)
+            if download and spec_export.origin(download) == approved:
+                usable.setdefault(download, url)
+        if len(usable) > spec_export.MAX_BATCH:
+            run.notices = (f'Ce lot dépasse {spec_export.MAX_BATCH} fichiers uniques. Relance avec une liste plus courte.',)
+            return self.show_spec_run(run)
+        notices = []
+        for download, url in usable.items():
+            with tempfile.TemporaryDirectory(prefix='jira-spec-') as tmp:
+                path = Path(tmp) / 'document'
+                try:
+                    filename = spec_export.download(path, download, approved)
+                    notices.extend(run.store(self.spec_root, url, path, filename))
+                except (spec_export.ExportError, OSError) as exc:
+                    key = next(key for key, linked, _ in run.links() if linked == url)
+                    detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Écriture du fichier impossible.'
+                    notices.append(f'{key} : {detail}')
+        run.notices = tuple(notices)
+        return self.show_spec_run(run)
+
+    def spec_import(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        ctype = self.headers.get('Content-Type', '')
+        if (not 0 < length <= spec_export.MAX_FILE + 65536 or len(ctype) > 512 or
+                '\r' in ctype or '\n' in ctype or self.headers.get_content_type() != 'multipart/form-data'):
+            raise SafetyError('Fichier manquant ou taille supérieure à 64 Mio.')
+        msg = BytesParser(policy=email_policy).parsebytes(
+            b'Content-Type: ' + ctype.encode('ascii') + b'\r\n\r\n' + self.rfile.read(length))
+        parts = {}
+        for field in msg.iter_parts():
+            name = field.get_param('name', header='content-disposition')
+            if name not in ('csrf', 'nonce', 'index', 'document') or name in parts or field.is_multipart():
+                raise SafetyError('Formulaire de classement invalide.')
+            parts[name] = field
+        if set(parts) != {'csrf', 'nonce', 'index', 'document'}:
+            raise SafetyError('Formulaire de classement incomplet.')
+        def value(name):
+            raw = parts[name].get_payload(decode=True)
+            if len(raw) > 128:
+                raise SafetyError('Formulaire de classement invalide.')
+            return raw.decode('ascii')
+        run = self.authorized_spec_run(value('csrf'), value('nonce'))
+        index = value('index')
+        links = list(run.links())
+        if not index.isascii() or not index.isdecimal() or not 0 <= int(index) < len(links):
+            raise SafetyError('Document non reconnu.')
+        file = parts['document']
+        filename, data = file.get_filename(), file.get_payload(decode=True)
+        if not filename or not data or len(data) > spec_export.MAX_FILE:
+            raise SafetyError('Fichier vide ou taille supérieure à 64 Mio.')
+        with tempfile.TemporaryDirectory(prefix='jira-spec-') as tmp:
+            path = Path(tmp) / 'document'
+            path.write_bytes(data)
+            run.notices = tuple(run.store(self.spec_root, links[int(index)][1], path, filename))
+        return self.show_spec_run(run)
 
     def do_POST(self):
         if not self.allowed() or self.path not in ('/preview', '/preview-batch', '/all', '/review', '/apply',
-                                                   '/refresh', '/ticket', '/settings', '/undo-review', '/undo', '/specifications'):
+                                                   '/refresh', '/ticket', '/settings', '/undo-review', '/undo', '/specifications',
+                                                   '/spec-batch', '/spec-import'):
             return self.response(home('Adresse non autorisée.'), 403)
         try:
+            if self.path == '/spec-import':
+                return self.spec_import()
             length = int(self.headers.get('Content-Length', '-1'))
             if not 0 <= length <= 131072:
                 raise SafetyError('Requête invalide.')
             form = parse_qs(self.rfile.read(length).decode('utf-8'), keep_blank_values=True)
             if self.path == '/specifications':
                 return self.find_specifications(form)
+            if self.path == '/spec-batch':
+                return self.spec_batch(form)
             if self.path in ('/refresh', '/ticket', '/settings', '/undo-review', '/undo'):
                 if form.get('csrf', [''])[0] != self.csrf:
                     raise SafetyError('Formulaire invalide.')

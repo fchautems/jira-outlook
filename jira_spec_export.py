@@ -1,0 +1,206 @@
+"""Local storage for Jira specifications, independent from the Jira session."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import time
+from email.message import Message
+from pathlib import Path
+from urllib.parse import urlsplit
+
+MAX_FILE = 64 * 1024**2
+MAX_BATCH = 40
+DOCUMENT_EXTENSIONS = {
+    '.pdf', '.doc', '.docx', '.odt', '.rtf', '.txt', '.xls', '.xlsx', '.ods', '.csv', '.ppt', '.pptx',
+    '.odp', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.md', '.zip',
+}
+
+
+class ExportError(ValueError):
+    pass
+
+
+def origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f'https://{parts.netloc.lower()}'
+
+
+def names(value) -> tuple[str, ...]:
+    values = value if isinstance(value, list) else [value]
+    found = {}
+    for item in values:
+        if isinstance(item, dict):
+            item = next((item[k] for k in ('name', 'value') if isinstance(item.get(k), str) and item[k].strip()), '')
+        if isinstance(item, str) and item.strip():
+            found.setdefault(item.strip().casefold(), item.strip())
+    return tuple(found.values())
+
+
+def component(value: str, fallback: str) -> str:
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', value).strip(' .')[:115].rstrip(' .')
+    device = r'(?i)^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)(\s*\.|$)'
+    if re.match(device, value):
+        value = '_' + value
+    return value or fallback
+
+
+def release_folder(name: str) -> str:
+    if not name:
+        return 'Sans release Jira'
+    clean = component(name, 'Release')
+    if clean != name or clean.casefold() == 'sans release jira':
+        clean += ' ~' + hashlib.sha256(name.casefold().encode()).hexdigest()[:10]
+    return clean
+
+
+def local_dir(path: Path) -> Path:
+    path.mkdir(exist_ok=True)
+    regular(path, directory=True)
+    return path
+
+
+def regular(path: Path, directory=False) -> None:
+    facts = path.lstat()
+    if (facts.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if hasattr(facts, 'st_file_attributes') else stat.S_ISLNK(facts.st_mode)):
+        raise ExportError('Les liens et jonctions ne sont pas utilisés pour le classement.')
+    if not (stat.S_ISDIR(facts.st_mode) if directory else stat.S_ISREG(facts.st_mode)):
+        raise ExportError('Emplacement de classement invalide.')
+
+
+def sha_file(path: Path) -> str:
+    regular(path)
+    checksum = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024**2), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def download(path: Path, url: str, approved: str) -> str:
+    """GET only a generated HTTPS Alfresco endpoint on the user's selected origin."""
+    import requests
+
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or parts.username is not None or not parts.hostname or
+            not re.fullmatch(r'/alfresco/api/-default-/public/alfresco/versions/1/'
+                             r'(?:nodes|shared-links)/[A-Za-z0-9_-]{1,128}/content', parts.path) or
+            parts.query != 'attachment=true' or parts.fragment or origin(url) != approved):
+        raise ExportError('Adresse de téléchargement non autorisée.')
+    try:
+        with requests.Session() as session:
+            session.trust_env = False  # Aucun jeton Jira, .netrc, proxy ni cookie navigateur.
+            with session.get(url, stream=True, allow_redirects=False, verify=True, timeout=(5, 15)) as res:
+                if res.status_code != 200:
+                    raise ExportError(f'Alfresco HTTP {res.status_code} : utilise le navigateur puis Classe un fichier.')
+                meta = Message()
+                meta['Content-Disposition'] = res.headers.get('Content-Disposition', '')
+                filename = meta.get_filename()
+                if not filename or meta.get_content_disposition() != 'attachment':
+                    raise ExportError('Alfresco n’a pas renvoyé de fichier joint. Essaie dans le navigateur.')
+                if res.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() in (
+                        'text/html', 'application/xhtml+xml', 'application/json'):
+                    raise ExportError('Alfresco a renvoyé une page ou un message, pas un document.')
+                size, started = 0, time.monotonic()
+                with path.open('wb') as out:
+                    for chunk in res.iter_content(chunk_size=64*1024):
+                        size += len(chunk)
+                        if size > MAX_FILE or time.monotonic() - started > 60:
+                            raise ExportError('Téléchargement trop volumineux ou trop lent. Essaie dans le navigateur.')
+                        out.write(chunk)
+                if not size:
+                    raise ExportError('Alfresco a renvoyé un fichier vide.')
+                return filename
+    except requests.RequestException as exc:
+        raise ExportError('Alfresco inaccessible en mode automatique. Essaie dans le navigateur.') from exc
+
+
+def index_for(folder: Path) -> tuple[Path, dict]:
+    path = folder / 'Index des spécifications.json'
+    if not path.exists() and not path.is_symlink():
+        return path, {'documents': {}}
+    regular(path)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data['documents'], dict):
+            raise ValueError
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ExportError('Index illisible : rien n’a été écrasé.') from exc
+    return path, data
+
+
+def store(root: Path, release: str, group: str, source: Path, filename: str, refs: list[dict]) -> tuple[str, bool]:
+    """Keep one copy per release and record all tickets/comments pointing to it."""
+    basename = filename.replace('\\', '/').rsplit('/', 1)[-1]
+    ext = Path(basename).suffix
+    if ext.lower() not in DOCUMENT_EXTENSIONS:
+        raise ExportError('Format de document non pris en charge.')
+    stem = component(basename[:-len(ext)], 'Spécification')
+    clean = stem + ext
+    folder = local_dir(local_dir(root) / release_folder(release))
+    destination = folder / component(group, 'Sans projet')
+    index, data = index_for(folder)
+    digest = sha_file(source)
+    entry = data['documents'].get(digest)
+    # Revalidate an indexed file before assuming it is still present and unchanged.
+    candidates = []
+    if isinstance(entry, dict):
+        rel = entry.get('fichier', '')
+        if isinstance(rel, str):
+            bits = rel.split('/')
+            if len(bits) == 2 and all(b and b not in ('.', '..') and not re.search(r'[<>:"\\|?*\x00-\x1f\x7f]', b) for b in bits):
+                candidates.append(folder.joinpath(*bits))
+    existing = None
+    for path in candidates:
+        try:
+            regular(path.parent, directory=True)
+            if sha_file(path) == digest:
+                existing = path
+                break
+        except (FileNotFoundError, ExportError):
+            pass
+    created = None
+    tmp_index = None
+    try:
+        if existing is None:
+            local_dir(destination)
+            for i in range(1000):
+                path = destination / (clean if not i else f'{stem} ({i+1}){ext}')
+                try:
+                    handle = path.open('xb')
+                except FileExistsError:
+                    if not path.is_symlink() and path.is_file() and sha_file(path) == digest:
+                        existing = path
+                        break
+                    continue
+                created = existing = path
+                with handle, source.open('rb') as inp:
+                    shutil.copyfileobj(inp, handle)
+                break
+            if existing is None:
+                raise ExportError('Trop de fichiers portent ce nom.')
+        rel = existing.relative_to(folder).as_posix()
+        references = entry.get('sources', []) if isinstance(entry, dict) else []
+        references = references if isinstance(references, list) else []
+        for ref in refs:
+            if ref not in references:
+                references.append(ref)
+        data['release Jira'] = release or None
+        data['documents'][digest] = {'fichier': rel, 'sources': references}
+        with tempfile.NamedTemporaryFile('w', dir=folder, encoding='utf-8', delete=False) as f:
+            tmp_index = Path(f.name)
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_index, index)
+        return f'{folder.name}/{rel}', created is not None
+    except BaseException:
+        if created is not None:
+            created.unlink(missing_ok=True)
+        raise
+    finally:
+        if tmp_index is not None:
+            tmp_index.unlink(missing_ok=True)

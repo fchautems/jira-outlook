@@ -28,6 +28,17 @@ Colle jusqu’à 200 numéros ou liens Jira (espaces, virgules ou retours à la 
 
 Un lien ouvre le document dans ton navigateur, avec tes droits Alfresco habituels. **Voir le commentaire** renvoie au commentaire source lorsque Jira fournit son identifiant. Pour les liens compatibles (partage rapide, Digital Workspace partagé, fiche avec identifiant de document), **Télécharger** demande directement le fichier au serveur Alfresco depuis ton navigateur. L’outil n’envoie pas le jeton Jira à Alfresco et ne modifie ni Jira ni Outlook. Le lien d’origine reste disponible si ton serveur n’expose pas l’API de téléchargement sur la même adresse ou si une connexion est requise. Il reconnaît les liens contenant Alfresco dans le nom d’hôte ou les chemins habituels /alfresco et /share/page, ainsi que les liens de partage rapide /share/s/ et Digital Workspace #/preview/s/.
 
+### Télécharger et classer les documents
+
+1. Colle la liste des tickets. Choisis **Par projet Jira** (par défaut) ou **Par ticket Jira**, puis lance la recherche.
+2. Vérifie les releases affichées. L’application lit **Version cible** en priorité, puis **Versions corrigées** ; elle n’utilise pas les versions affectées. Si Jira indique plusieurs versions, le document est classé dans chacune. Si la version est absente ou illisible, il va dans **Sans release Jira**.
+3. Choisis le serveur Alfresco proposé, puis **Télécharger et classer le lot**. Le classement se fait sur ce PC dans le dossier **Spécifications**, à côté du lanceur : `Spécifications / <release> / <clé projet ou ticket> / <fichier>`. Aucun document n’est ouvert automatiquement.
+
+Le lot (40 fichiers uniques max. par serveur, 64 Mio max. par fichier) utilise les liens directs HTTPS sans redirection, sans transmettre la clé Jira ni reprendre la session du navigateur. Pour un document qui exige cette session, télécharge-le avec le bouton **Télécharger** ou le lien d’origine, puis utilise **Classer un fichier déjà téléchargé** sur la ligne correspondante.
+
+Un lien direct équivalent n’est téléchargé qu’une fois par lot. Le contenu des fichiers est comparé par SHA-256 dans chaque release. L’**Index des spécifications.json** conserve le chemin de l’exemplaire enregistré et tous les tickets/commentaires associés, même entre regroupements ou relances. Les fichiers différents portant le même nom restent séparés, avec un suffixe. Le dossier est exclu de Git.
+
+
 ## Vérifications
 
 Exécuter `python -m unittest discover -s .` dans le dossier. Les tests simulent Jira et Outlook ; un contrôle sur le poste professionnel reste nécessaire pour leur intégration réelle.
