@@ -22,6 +22,12 @@ Une mention @ ancienne n’entraîne pas un nouveau déplacement si un mail du t
 
 Le statut, l’assignation, les composants, les commentaires et la version ciblée proviennent de Jira. Seul le numéro du ticket est extrait de l’objet des mails Outlook. Une réponse Jira indisponible ou un changement depuis l’aperçu arrête l’opération concernée.
 
+## Onglet Spécifications
+
+Colle jusqu’à 200 numéros ou liens Jira (espaces, virgules ou retours à la ligne), puis clique sur **Rechercher les liens Alfresco**. L’outil lit toutes les pages de commentaires accessibles avec la clé Jira déjà configurée. Il regroupe les liens trouvés par ticket, sans doublon dans un même ticket, et indique les tickets sans résultat ou en erreur.
+
+Un lien ouvre le document dans ton navigateur, avec tes droits Alfresco habituels. **Voir le commentaire** renvoie au commentaire source lorsque Jira fournit son identifiant. L’outil ne télécharge aucun document et ne modifie ni Jira ni Outlook. Il reconnaît les liens contenant Alfresco dans le nom d’hôte ou les chemins habituels /alfresco et /share/page.
+
 ## Vérifications
 
-Exécuter `python -m unittest discover -s . -p test_jira_web.py` dans le dossier. Les tests simulent Jira et Outlook ; un contrôle sur le poste professionnel reste nécessaire pour leur intégration réelle.
+Exécuter `python -m unittest discover -s .` dans le dossier. Les tests simulent Jira et Outlook ; un contrôle sur le poste professionnel reste nécessaire pour leur intégration réelle.

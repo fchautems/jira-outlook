@@ -14,9 +14,10 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from jira_outlook_v8 import (Config, Executor, Mail, OutlookAccess, SafetyError,
                              latest, mail_keys, norm, ticket_of, metadata_check)
@@ -196,7 +197,7 @@ class JiraClient:
         except Exception as exc:
             raise SafetyError('Lecture Jira impossible (réseau, certificat ou réponse) : aucune opération.') from exc
 
-    def comments(self, key: str) -> list[dict]:
+    def comments(self, key: str, allow_structured: bool = False) -> list[dict]:
         out, start, total = [], 0, None
         while total is None or start < total:
             page = self.get(f'/rest/api/2/issue/{quote(key)}/comment', {'startAt': start, 'maxResults': 100})
@@ -205,7 +206,7 @@ class JiraClient:
                 raise SafetyError('Pagination des commentaires Jira incomplète : aucun déplacement.')
             if not rows and start < page_total:
                 raise SafetyError('Page vide dans les commentaires Jira : aucun déplacement.')
-            if any(not isinstance(c, dict) or not isinstance(c.get('body'), str) for c in rows):
+            if any(not isinstance(c, dict) or not isinstance(c.get('body'), (str, dict) if allow_structured else str) for c in rows):
                 raise SafetyError('Commentaire Jira illisible : aucun déplacement.')
             out.extend(rows)
             start += len(rows)
@@ -692,6 +693,7 @@ select{font:inherit;padding:12px;border:1px solid #b8c9d9;border-radius:10px;bac
 .settings-panel .setting-status{margin:8px 0;font-size:13px}.settings-panel button{margin-top:12px}
 .num{text-align:right}.loading{position:fixed;inset:0;background:#fffffff2;display:none;align-items:center;justify-content:center;z-index:10;text-align:center}.loading.active{display:flex}.loading strong{font-size:24px}.mini{font-size:12px;color:#64778e}.info{background:#eaf4fa;padding:12px;border-radius:10px}
 .issues th button{border:0;background:transparent;color:inherit;padding:0;font:inherit;text-align:left;cursor:pointer}.issues th button:hover,.issues th button:focus{color:#145d83;text-decoration:underline}.issues th[aria-sort="ascending"] button:after{content:" ▲"}.issues th[aria-sort="descending"] button:after{content:" ▼"}.issues tr.processed{opacity:.65}.issues tr.processed:hover{background:inherit}
+.app-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}.app-tabs [aria-current=page]{background:#145d83;color:white}#spec-tickets{display:block;width:min(100%,900px);font:inherit;border:1px solid #b8c9d9;border-radius:10px;padding:12px;resize:vertical}.spec-links{overflow-wrap:anywhere}
 @media(max-width:650px){.shell{margin:18px auto}.card{padding:20px}.grid{grid-template-columns:1fr}form.row{flex-direction:column}}
 '''
 
@@ -729,9 +731,153 @@ form.addEventListener('change',update);sortRows();update();
 '''
 
 
-def render(content: str, header_menu: str = '') -> bytes:
+SPEC_KEY = re.compile(r'(?<![\w-])[A-Z][A-Z0-9_]*-[1-9][0-9]*(?![\w-])', re.I | re.ASCII)
+SPEC_URL = re.compile(r"""https?://[^\s<>"'\[\]|{}]+""", re.I)
+SPEC_LIMIT = 200
+
+
+def specification_keys(raw: str) -> list[str]:
+    keys = list(dict.fromkeys(m.group().upper() for m in SPEC_KEY.finditer(raw)))
+    if not keys:
+        raise SafetyError('Colle au moins un numéro Jira, par exemple ABC-123.')
+    if len(keys) > SPEC_LIMIT:
+        raise SafetyError(f'Limite de {SPEC_LIMIT} tickets par recherche.')
+    return [safe_key(k) for k in keys]
+
+
+class CommentHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.urls = []
+        self.texts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a':
+            self.urls.extend(v for k, v in attrs if k == 'href' and v)
+
+    def handle_data(self, data):
+        self.texts.append(data)
+
+
+def comment_values(body):
+    if isinstance(body, str):
+        parser = CommentHTML()
+        try:
+            parser.feed(body)
+            parser.close()
+        except ValueError:
+            yield body
+        else:
+            yield from parser.urls
+            yield from parser.texts
+        return
+    pending = [body]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if isinstance(node.get('text'), str):
+            yield node['text']
+        attrs = node.get('attrs')
+        if isinstance(attrs, dict):
+            for k in ('href', 'url'):
+                if isinstance(attrs.get(k), str):
+                    yield attrs[k]
+        for k in ('content', 'marks'):
+            if isinstance(node.get(k), list):
+                pending.extend(reversed(node[k]))
+
+
+def alfresco_links(body) -> list[str]:
+    links = {}
+    for value in comment_values(body):
+        for match in SPEC_URL.finditer(value):
+            url = match.group().rstrip('.,;:!?')
+            while url.endswith(')') and url.count(')') > url.count('('):
+                url = url[:-1]
+            if '\\' in url or any(ord(c) < 32 or ord(c) == 127 for c in url):
+                continue
+            try:
+                part = urlsplit(url)
+                host = part.hostname or ''
+                port = part.port
+            except ValueError:
+                continue
+            path = unquote(part.path).casefold()
+            if not host or part.username is not None or part.password is not None:
+                continue
+            if (not re.search(r'(^|[.-])alfresco([.-]|$)', host, re.I)
+                    and not re.search(r'/(alfresco(?:-service)?(?:/|$)|share/page(?:/|$))', path)):
+                continue
+            key = (part.scheme.lower(), host.lower(), port, part.path, part.query, part.fragment)
+            links.setdefault(key, url)
+    return list(links.values())
+
+
+def specification_results(client, keys: list[str]) -> list[tuple]:
+    results = []
+    for key in keys:
+        try:
+            found = {}
+            for row in client.comments(key, allow_structured=True):
+                comment_id = str(row.get('id') or '')
+                for url in alfresco_links(row['body']):
+                    if url not in found or (not found[url] and comment_id.isascii() and comment_id.isdigit()):
+                        found[url] = comment_id if comment_id.isascii() and comment_id.isdigit() else ''
+            results.append((key, list(found.items()), ''))
+        except SafetyError as exc:
+            msg = str(exc).replace(' : aucun déplacement.', '.').replace(' : aucune opération.', '.')
+            results.append((key, [], msg))
+    return results
+
+
+def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='') -> bytes:
+    esc = html.escape
+    output = ''
+    if results is not None:
+        total = sum(len(links) for _, links, _ in results)
+        output = f'<section class="card"><h2>{total} lien(s) sur {len(results)} ticket(s)</h2>'
+        for key, links, failure in results:
+            browse = f'{base}/browse/{quote(key)}' if base else ''
+            ref = (f'<a href="{esc(browse, quote=True)}" target="_blank" rel="noopener noreferrer">{esc(key)}</a>'
+                   if browse else esc(key))
+            output += f'<article class="ticket"><h3>{ref}</h3>'
+            if failure:
+                output += f'<p class="alert">{esc(failure)}</p>'
+            elif not links:
+                output += '<p>Aucun lien Alfresco trouvé dans les commentaires accessibles.</p>'
+            else:
+                output += '<ul class="spec-links">'
+                for url, comment in links:
+                    anchor = ''
+                    if browse and comment:
+                        src = f'{browse}?focusedCommentId={comment}#comment-{comment}'
+                        anchor = (f' <a class="mini" href="{esc(src, quote=True)}" target="_blank" '
+                                  'rel="noopener noreferrer">Voir le commentaire</a>')
+                    display = urlsplit(url)
+                    label = display.netloc + display.path
+                    output += (f'<li><a href="{esc(url, quote=True)}" target="_blank" '
+                               f'rel="noopener noreferrer">{esc(label)}</a>{anchor}</li>')
+                output += '</ul>'
+            output += '</article>'
+        output += '</section>'
+    alert = f'<p class="alert">{esc(error)}</p>' if error else ''
+    form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
+            f'Aucune modification dans Jira ou Outlook. Les documents ne sont pas téléchargés.</p>{alert}'
+            f'<form action="/specifications" method="post" autocomplete="off">'
+            f'<input type="hidden" name="csrf" value="{esc(csrf, quote=True)}">'
+            '<label for="spec-tickets">Tickets Jira</label><textarea id="spec-tickets" name="tickets" rows="5" '
+            f'maxlength="24000" placeholder="ABC-123, ABC-456" required>{esc(raw)}</textarea>'
+            '<p class="mini">Colle les numéros ou liens Jira, séparés par des retours à la ligne, des espaces ou des virgules.</p>'
+            '<button>Rechercher les liens Alfresco</button></form></section>')
+    return render(form + output, menu, active='specs')
+
+
+def render(content: str, header_menu: str = '', active='table') -> bytes:
     right = f'<div class="header-tools"><span class="tag">Analyse locale</span>{header_menu}</div>'
-    doc = f'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jira · Outlook</title><style>{CSS}</style><script src="/app.js" defer></script></head><body><main class="shell"><header><span class="brand">JIRA · OUTLOOK</span>{right}</header>{content}<small>Interface locale sur cet ordinateur</small></main><div id="busy" class="loading"><div><strong>Traitement en cours…</strong><p>La page affichera le résultat à la fin. <span id="seconds">0 s</span></p></div></div></body></html>'''
+    nav = ''.join(f'<a href="{href}" class="button quiet"{" aria-current=page" if active == tab else ""}>{label}</a>'
+                  for tab, href, label in (('table', '/table', 'Tableau Jira'), ('specs', '/specifications', 'Spécifications')))
+    doc = f'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jira · Outlook</title><style>{CSS}</style><script src="/app.js" defer></script></head><body><main class="shell"><header><span class="brand">JIRA · OUTLOOK</span>{right}</header><nav class="app-tabs" aria-label="Sections">{nav}</nav>{content}<small>Interface locale sur cet ordinateur</small></main><div id="busy" class="loading"><div><strong>Traitement en cours…</strong><p>La page affichera le résultat à la fin. <span id="seconds">0 s</span></p></div></div></body></html>'''
     return doc.encode('utf-8')
 
 
@@ -951,6 +1097,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return self.response(home('Adresse non autorisée.'), 403)
+        if self.path == '/specifications':
+            return self.response(specifications_page(self.csrf, menu=self.specifications_menu()))
         if self.path in ('/', '/analyze'):
             if self.path == '/analyze' or not type(self).overview or time.monotonic()-type(self).overview[2] >= 1800:
                 try:
@@ -1000,15 +1148,41 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect('/')
         return self.response(home('Adresse inconnue.'), 404)
 
+    def specifications_menu(self):
+        try:
+            _, token = read_env(self.pilot.env_path, require_token=False)
+        except SafetyError:
+            token = ''
+        return settings_menu(self.csrf, read_mention_name(self.pilot.env_path), '', bool(token))
+
+    def find_specifications(self, form):
+        raw = form.get('tickets', [''])[0]
+        menu = self.specifications_menu()
+        if form.get('csrf', [''])[0] != self.csrf:
+            return self.response(specifications_page(self.csrf, error='Formulaire invalide.', menu=menu), 403)
+        try:
+            if len(raw) > 24000:
+                raise SafetyError('Liste trop longue.')
+            keys = specification_keys(raw)
+            client = self.pilot.client()
+            results = specification_results(client, keys)
+        except SafetyError as exc:
+            return self.response(specifications_page(self.csrf, raw[:24000], error=str(exc), menu=menu), 400)
+        except Exception:
+            return self.response(specifications_page(self.csrf, raw, error='Recherche impossible. Vérifie la connexion Jira.', menu=menu), 500)
+        return self.response(specifications_page(self.csrf, raw, results, getattr(client, 'url', ''), menu=menu))
+
     def do_POST(self):
         if not self.allowed() or self.path not in ('/preview', '/preview-batch', '/all', '/review', '/apply',
-                                                   '/refresh', '/ticket', '/settings', '/undo-review', '/undo'):
+                                                   '/refresh', '/ticket', '/settings', '/undo-review', '/undo', '/specifications'):
             return self.response(home('Adresse non autorisée.'), 403)
         try:
             length = int(self.headers.get('Content-Length', '-1'))
             if not 0 <= length <= 131072:
                 raise SafetyError('Requête invalide.')
             form = parse_qs(self.rfile.read(length).decode('utf-8'), keep_blank_values=True)
+            if self.path == '/specifications':
+                return self.find_specifications(form)
             if self.path in ('/refresh', '/ticket', '/settings', '/undo-review', '/undo'):
                 if form.get('csrf', [''])[0] != self.csrf:
                     raise SafetyError('Formulaire invalide.')
