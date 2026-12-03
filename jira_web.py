@@ -27,6 +27,7 @@ from jira_outlook_v8 import (Config, Executor, Mail, OutlookAccess, SafetyError,
 
 import jira_spec_export as spec_export
 import jira_spec_edge as spec_edge
+import jira_spec_firefox as spec_firefox
 
 BASE = Path(__file__).resolve().parent
 KEY = re.compile(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', re.I)
@@ -973,6 +974,7 @@ class SpecificationRun:
     retry: tuple[str, ...] = ()
     retry_server: str = ''
     retry_mode: str = ''
+    firefox: spec_firefox.BrowserBatch | None = None
 
     def links(self):
         for key, links, _ in self.results:
@@ -982,6 +984,16 @@ class SpecificationRun:
     def origins(self):
         return sorted({spec_export.origin(download) for _, url, _ in self.links()
                        if (download := alfresco_download_url(url))})
+
+    def firefox_urls(self, approved=''):
+        targets = {}
+        for _, url, _ in self.links():
+            canonical = alfresco_download_url(url)
+            if canonical and spec_firefox.browser_filename(canonical):
+                server = spec_export.origin(canonical)
+                if spec_export.valid_server(server) and (not approved or approved == server):
+                    targets.setdefault(canonical, url)
+        return targets
 
     def file_targets(self, url):
         targets = {}
@@ -1031,6 +1043,10 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
                        'Un fichier « renvoi … .txt » indique qu’un document identique est déjà classé, pas un échec. '
                        'L’index de la release conserve tous les tickets liés.</p>')
+            firefox_servers = sorted({spec_export.origin(url) for url in run.firefox_urls()})
+            if firefox_servers:
+                output += (f'<div hidden id="jira-firefox-bridge" data-nonce="{esc(run.nonce)}" '
+                           f'data-csrf="{esc(csrf)}" data-servers="{esc(json.dumps(firefox_servers))}"></div>')
             sites = run.origins()
             if sites:
                 if len(sites) == 1:
@@ -1353,6 +1369,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def spec_json(self, value, status=200):
+        body = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        return self.wfile.write(body)
+
     def redirect(self, path: str):
         self.send_response(303)
         self.send_header('Location', path)
@@ -1369,6 +1395,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return self.response(home('Adresse non autorisée.'), 403)
+        if self.path == '/spec-firefox-result' and type(self).spec_run:
+            return self.show_spec_run(type(self).spec_run)
         if self.path == '/specifications':
             previous, grouping = spec_export.load_state(self.spec_state)
             return self.response(specifications_page(self.csrf, previous, menu=self.specifications_menu(), grouping=grouping,
@@ -1556,6 +1584,63 @@ class Handler(BaseHTTPRequestHandler):
                        counts, *notices)
         return self.show_spec_run(run)
 
+    def spec_firefox(self, form):
+        def value(name):
+            return form.get(name, [''])[0]
+        try:
+            run = self.authorized_spec_run(value('csrf'), value('nonce'))
+            if self.path == '/spec-firefox-plan':
+                approved = value('server')
+                if not approved or not spec_export.valid_server(approved):
+                    raise SafetyError('Serveur non reconnu.')
+                urls = run.firefox_urls(approved)
+                if not 0 < len(urls) <= spec_export.MAX_BATCH:
+                    raise SafetyError('Aucun lien direct compatible, ou plus de 40 fichiers sur ce serveur.')
+                if run.firefox is not None:
+                    raise SafetyError('Un lot Firefox est déjà ouvert. Relance une recherche pour repartir.')
+                run.firefox = spec_firefox.BrowserBatch(approved, urls)
+                run.notices = ()
+                return self.spec_json({'token': run.firefox.token, 'jobs': list(run.firefox.jobs())})
+
+            batch = run.firefox
+            if not batch or not secrets.compare_digest(batch.token, value('batch')):
+                raise SafetyError('Lot Firefox inconnu ou expiré.')
+            if self.path == '/spec-firefox-finish':
+                total = len(batch.urls)
+                message = f'Firefox : {batch.classified} fichier(s) classé(s) ou déjà présent(s) sur {total}.'
+                run.notices = (message, *batch.failed, *batch.notes)
+                run.firefox = None
+                return self.spec_json({'message': message})
+
+            raw_index = value('index')
+            if not re.fullmatch(r'[0-9]{1,2}', raw_index) or not 0 <= int(raw_index) < len(batch.urls):
+                raise SafetyError('Document non reconnu.')
+            index = int(raw_index)
+            if index in batch.received:
+                raise SafetyError('Document déjà traité.')
+            url = list(batch.urls.values())[index]
+            key = next(key for key, linked, _ in run.links() if linked == url)
+            label = spec_export.legacy_filename(urlsplit(url).path) or 'document'
+            reason = value('failure')[:160]
+            classified = False
+            if not reason:
+                try:
+                    path, filename = batch.staged_file(index, value('filename'), value('mime'), value('final_url'))
+                    outcomes = run.store(self.spec_root, url, path, filename)
+                    batch.notes.extend(outcomes)
+                    classified = bool(outcomes) and all(not result.startswith('Classement impossible') for result in outcomes)
+                    if not classified:
+                        reason = 'Le fichier reçu n’a pas été classé.'
+                except (spec_export.ExportError, OSError, ValueError) as exc:
+                    reason = str(exc) if isinstance(exc, spec_export.ExportError) else 'Le fichier local est indisponible.'
+            if reason:
+                batch.failed.append(f'Échec : {key} / {label} : {reason}')
+            batch.classified += int(classified)
+            batch.received.add(index)
+            return self.spec_json({'classified': classified})
+        except (SafetyError, spec_export.ExportError) as exc:
+            return self.spec_json({'error': str(exc)}, 400)
+
     def spec_import(self):
         length = int(self.headers.get('Content-Length', '0'))
         ctype = self.headers.get('Content-Type', '')
@@ -1595,7 +1680,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed() or self.path not in ('/preview', '/preview-batch', '/all', '/review', '/apply',
                                                    '/refresh', '/ticket', '/settings', '/undo-review', '/undo', '/specifications',
-                                                   '/spec-batch', '/spec-import'):
+                                                   '/spec-batch', '/spec-import', '/spec-firefox-plan',
+                                                   '/spec-firefox-file', '/spec-firefox-finish'):
             return self.response(home('Adresse non autorisée.'), 403)
         try:
             if self.path == '/spec-import':
@@ -1608,6 +1694,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.find_specifications(form)
             if self.path == '/spec-batch':
                 return self.spec_batch(form)
+            if self.path in ('/spec-firefox-plan', '/spec-firefox-file', '/spec-firefox-finish'):
+                return self.spec_firefox(form)
             if self.path in ('/refresh', '/ticket', '/settings', '/undo-review', '/undo'):
                 if form.get('csrf', [''])[0] != self.csrf:
                     raise SafetyError('Formulaire invalide.')

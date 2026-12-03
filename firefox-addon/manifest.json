@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Jira Outlook – Télécharger le lot",
+  "version": "0.1.0",
+  "description": "Télécharge le lot de spécifications sur le portail choisi et le classe avec Jira Outlook local.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "jira-outlook-specs@fchautems.github.io",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {"required": ["none"]}
+    }
+  },
+  "permissions": ["activeTab", "scripting", "downloads"],
+  "action": {"default_title": "Jira Outlook – Télécharger le lot", "default_popup": "popup.html"},
+  "background": {"scripts": ["worker.js"]}
+}
