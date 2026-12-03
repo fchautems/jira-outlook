@@ -179,6 +179,36 @@ class JiraFacts:
     def closed(self) -> bool:
         return norm(self.status) in CLOSED
 
+@dataclass(frozen=True)
+class SpecificationMetadata:
+    project: str = ''
+    releases: tuple[str, ...] = ()
+    title: str = ''
+    description: str = ''
+    unavailable: bool = False
+
+
+def specification_description(value) -> str:
+    if isinstance(value, str):
+        return value
+    # Jira peut fournir du texte brut ou le format structuré Atlassian.
+    parts = []
+    stack = [value]
+    breaks = {'paragraph', 'heading', 'listItem', 'tableRow', 'hardBreak'}
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            parts.append(node)
+        elif isinstance(node, dict):
+            if node.get('type') in breaks:
+                stack.append('\n')
+            if isinstance(node.get('content'), list):
+                stack.extend(child for child in reversed(node['content']) if isinstance(child, dict))
+            if isinstance(node.get('text'), str):
+                parts.append(node['text'])
+    return ''.join(parts).strip()
+
+
 class JiraClient:
     def __init__(self, env_path: Path = BASE / 'jira_api.env'):
         self.env_path = env_path
@@ -220,35 +250,47 @@ class JiraClient:
                 raise SafetyError('Pagination des commentaires Jira incohérente.')
         return out
 
-    def target_field(self) -> str | None:
-        if hasattr(self, '_target_field'):
-            return self._target_field
-        try:
-            response = self.session.get(self.url + '/rest/api/2/field',
-                                        headers={'Accept': 'application/json'}, timeout=(15, 30),
-                                        allow_redirects=False, verify=True)
-            fields = response.json() if response.status_code == 200 else []
-            names = {'version cible', 'versions cibles', 'version ciblee', 'versions ciblees'}
-            matches = [f['id'] for f in fields if isinstance(f, dict) and
-                       norm(f.get('name')).replace('(s)', 's') in names and isinstance(f.get('id'), str)] if isinstance(fields, list) else []
-            self._target_field = matches[0] if len(matches) == 1 else None
-        except Exception:
-            self._target_field = None
-        return self._target_field
+    def field_catalog(self) -> list[dict]:
+        if not hasattr(self, '_field_catalog'):
+            try:
+                response = self.session.get(self.url + '/rest/api/2/field',
+                                            headers={'Accept': 'application/json'}, timeout=(15, 30),
+                                            allow_redirects=False, verify=True)
+                fields = response.json() if response.status_code == 200 else []
+                self._field_catalog = [f for f in fields if isinstance(f, dict)] if isinstance(fields, list) else []
+            except Exception:
+                self._field_catalog = []
+        return self._field_catalog
 
-    def specification_metadata(self, key: str) -> tuple[str, tuple[str, ...]]:
+    def target_field(self) -> str | None:
+        names = {'version cible', 'versions cibles', 'version ciblee', 'versions ciblees'}
+        matches = [f['id'] for f in self.field_catalog() if isinstance(f.get('id'), str)
+                   and norm(f.get('name')).replace('(s)', 's') in names]
+        return matches[0] if len(matches) == 1 else None
+
+    def specification_project_fields(self) -> tuple[str, ...]:
+        fields = {}
+        for field in self.field_catalog():
+            ident, name = field.get('id'), norm(field.get('name'))
+            if isinstance(ident, str) and re.fullmatch(r'customfield_[0-9]+', ident) and name in ('projet', 'project'):
+                fields.setdefault(name, []).append(ident)
+        return tuple(dict.fromkeys(fields.get('projet') or fields.get('project') or ()))
+
+    def specification_metadata(self, key: str) -> SpecificationMetadata:
         target = self.target_field()
-        fields_param = 'project,fixVersions' + (',' + target if target else '')
-        issue = self.get(f'/rest/api/2/issue/{quote(key)}', {'fields': fields_param})
+        project_fields = self.specification_project_fields()
+        requested = ['project', 'fixVersions', 'summary', 'description', *project_fields] + ([target] if target else [])
+        issue = self.get(f'/rest/api/2/issue/{quote(key)}', {'fields': ','.join(dict.fromkeys(requested))})
         if str(issue.get('key', '')).upper() != key or not isinstance(issue.get('fields'), dict):
             raise SafetyError('Métadonnées de release Jira indisponibles.')
         fields = issue['fields']
-        raw_project = fields.get('project')
-        project = raw_project.get('key') if isinstance(raw_project, dict) else None
-        if not isinstance(project, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', project):
-            project = key.rsplit('-', 1)[0]
+        custom = [name for fid in project_fields for name in spec_export.names(fields.get(fid))]
+        projects = spec_export.names(custom) if project_fields else spec_export.names(fields.get('project'))
+        project = projects[0] if len(projects) == 1 else ''
         releases = spec_export.names(fields.get(target)) or spec_export.names(fields.get('fixVersions'))
-        return project.upper(), releases
+        title = fields.get('summary')
+        return SpecificationMetadata(project, releases, title if isinstance(title, str) else '',
+                                     specification_description(fields.get('description')))
 
     def facts(self, key: str, full: bool = False) -> JiraFacts:
         if self._me is None:
@@ -713,6 +755,7 @@ select{font:inherit;padding:12px;border:1px solid #b8c9d9;border-radius:10px;bac
 .num{text-align:right}.loading{position:fixed;inset:0;background:#fffffff2;display:none;align-items:center;justify-content:center;z-index:10;text-align:center}.loading.active{display:flex}.loading strong{font-size:24px}.mini{font-size:12px;color:#64778e}.info{background:#eaf4fa;padding:12px;border-radius:10px}
 .issues th button{border:0;background:transparent;color:inherit;padding:0;font:inherit;text-align:left;cursor:pointer}.issues th button:hover,.issues th button:focus{color:#145d83;text-decoration:underline}.issues th[aria-sort="ascending"] button:after{content:" ▲"}.issues th[aria-sort="descending"] button:after{content:" ▼"}.issues tr.processed{opacity:.65}.issues tr.processed:hover{background:inherit}
 .app-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}.app-tabs [aria-current=page]{background:#145d83;color:white}#spec-tickets{display:block;width:min(100%,900px);font:inherit;border:1px solid #b8c9d9;border-radius:10px;padding:12px;resize:vertical}.spec-links{overflow-wrap:anywhere}.spec-download{font-size:13px;padding:6px 12px;margin:2px 6px}
+.spec-table{min-width:760px;width:100%;border-collapse:collapse}.spec-table td,.spec-table th{vertical-align:top;padding:10px;overflow-wrap:anywhere;white-space:normal}.spec-table td:nth-child(3){min-width:180px}.spec-table td:last-child{min-width:240px}.spec-table p{margin:0}.spec-table ul{margin:0;padding-left:18px}.spec-table summary{cursor:pointer}.spec-table .spec-description{white-space:pre-wrap;margin-top:8px}
 @media(max-width:650px){.shell{margin:18px auto}.card{padding:20px}.grid{grid-template-columns:1fr}form.row{flex-direction:column}}
 '''
 
@@ -922,11 +965,17 @@ class SpecificationRun:
         for key, linked, comment in self.links():
             if (alfresco_download_url(linked) or linked) != identity:
                 continue
-            project, releases, _ = self.metadata[key]
-            group = project if self.grouping == 'project' else key
+            metadata = self.metadata[key]
+            project, releases = metadata.project, metadata.releases
+            if self.grouping == 'ticket':
+                group = (key,)
+            elif self.grouping == 'project':
+                group = (spec_export.project_folder(project),)
+            else:
+                group = (spec_export.project_folder(project), key)
             for release in releases or ('',):
                 targets.setdefault(release, []).append({
-                    'ticket': key, 'projet Jira': project, 'commentaire': comment, 'dossier attendu': group,
+                    'ticket': key, 'projet Jira': project or None, 'commentaire': comment, 'dossier attendu': '/'.join(group),
                 })
         return targets
 
@@ -934,7 +983,8 @@ class SpecificationRun:
         notices = []
         for release, refs in self.file_targets(url).items():
             try:
-                dest, created = spec_export.store(root, release, refs[0]['dossier attendu'], path, filename, refs)
+                groups = [tuple(ref['dossier attendu'].split('/')) for ref in refs]
+                dest, created = spec_export.store(root, release, groups[0], path, filename, refs, groups)
                 notices.append(('Enregistré : ' if created else 'Déjà présent, références mises à jour : ') + dest)
             except (spec_export.ExportError, OSError) as exc:
                 detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Vérifie le dossier et son index.'
@@ -942,10 +992,10 @@ class SpecificationRun:
         return notices
 
 
-def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None) -> bytes:
+def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='', run=None, root=None, grouping='nested') -> bytes:
     esc = html.escape
     output = ''
-    grouping = run.grouping if run else 'project'
+    grouping = run.grouping if run else grouping
     hidden = (f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
               f'<input type="hidden" name="nonce" value="{esc(run.nonce)}">') if run else ''
     link_index = 0
@@ -955,7 +1005,8 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
         if run and total:
             output += f'<p>Dossier local : <code>{esc(str(root))}</code></p>'
             output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
-                       'L’index de la release conserve tous les tickets liés. Sans version Jira : « Sans release Jira ».</p>')
+                       'Pour les autres tickets, un renvoi indique où le retrouver. '
+                       'L’index de la release conserve tous les tickets liés.</p>')
             options = ''.join(f'<option value="{esc(site, quote=True)}">{esc(site)}</option>' for site in run.origins())
             if options:
                 output += (f'<form class="actions" method="post" action="/spec-batch">{hidden}'
@@ -964,19 +1015,33 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                            '<button>Télécharger et classer le lot</button></form>'
                            '<p class="mini">Ce bouton ne reprend pas la connexion de ton navigateur. '
                            'Si Alfresco exige cette connexion, télécharge le fichier puis utilise « Classer un fichier ».</p>')
-            if run.notices:
-                output += '<ul class="info">' + ''.join(f'<li>{esc(n)}</li>' for n in run.notices) + '</ul>'
+        if run and run.notices:
+            output += '<ul class="info">' + ''.join(f'<li>{esc(n)}</li>' for n in run.notices) + '</ul>'
+        output += ('<div class="tablewrap"><table class="spec-table"><thead><tr>'
+                   '<th>Ticket</th><th>Titre</th><th>Description</th><th>Projet</th><th>Release</th>'
+                   '<th>Spécifications</th></tr></thead><tbody>')
         for key, links, failure in results:
             browse = f'{base}/browse/{quote(key)}' if base else ''
             ref = (f'<a href="{esc(browse, quote=True)}" target="_blank" rel="noopener noreferrer">{esc(key)}</a>'
                    if browse else esc(key))
-            output += f'<article class="ticket"><h3>{ref}</h3>'
-            if run:
-                project, releases, unknown = run.metadata[key]
-                release_label = ', '.join(releases) if releases else 'Sans release Jira'
-                if unknown:
-                    release_label += ' (lecture des métadonnées impossible)'
-                output += f'<p class="mini">Projet : {esc(project)} · Release : {esc(release_label)}</p>'
+            metadata = run.metadata[key] if run else SpecificationMetadata()
+            project_label = metadata.project or 'Non renseigné ou ambigu'
+            release_label = ', '.join(metadata.releases) if metadata.releases else 'Sans release Jira'
+            if metadata.unavailable:
+                release_label += ' (lecture impossible)'
+            description = metadata.description.strip()
+            if len(description) > 155 or '\n' in description:
+                preview = ' '.join(description.split())[:150]
+                description_cell = (f'<details><summary>{esc(preview)}…</summary>'
+                                    f'<p class="spec-description">{esc(description[:16000])}</p>'
+                                    + ('<p>Ouvre le ticket Jira pour la suite.</p>' if len(description) > 16000 else '')
+                                    + '</details>')
+            else:
+                description_cell = esc(description) or '—'
+            title = esc(metadata.title) or '—'
+            output += (f'<tr><th scope="row">{ref}</th><td>{title}</td>'
+                       f'<td>{description_cell}</td><td>{esc(project_label)}</td>'
+                       f'<td>{esc(release_label)}</td><td>')
             if failure:
                 output += f'<p class="alert">{esc(failure)}</p>'
             elif not links:
@@ -1007,8 +1072,8 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                     output += (f'<li><a href="{esc(url, quote=True)}" target="_blank" '
                                f'rel="noopener noreferrer">{esc(label)}</a>{download}{anchor}{manual}</li>')
                 output += '</ul>'
-            output += '</article>'
-        output += '</section>'
+            output += '</td></tr>'
+        output += '</tbody></table></div></section>'
     alert = f'<p class="alert">{esc(error)}</p>' if error else ''
     form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
             f'Aucune modification dans Jira ou Outlook. Le bouton Télécharger utilise ton accès Alfresco. '
@@ -1020,8 +1085,9 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             '<p class="mini">Colle les numéros ou liens Jira, séparés par des retours à la ligne, des espaces ou des virgules.</p>'
             '<label for="spec-grouping">Sous-dossiers</label>'
             '<select id="spec-grouping" name="grouping">'
-            f'<option value="project"{" selected" if grouping == "project" else ""}>Par projet Jira</option>'
-            f'<option value="ticket"{" selected" if grouping == "ticket" else ""}>Par ticket Jira</option>'
+            f'<option value="nested"{" selected" if grouping == "nested" else ""}>Par projet puis par ticket</option>'
+            f'<option value="project"{" selected" if grouping == "project" else ""}>Par projet</option>'
+            f'<option value="ticket"{" selected" if grouping == "ticket" else ""}>Par ticket</option>'
             '</select> <button>Rechercher les liens Alfresco</button></form></section>')
     return render(form + output, menu, active='specs')
 
@@ -1221,6 +1287,7 @@ class Handler(BaseHTTPRequestHandler):
     csrf = secrets.token_urlsafe(32)
     spec_run = None
     spec_root = BASE / 'Spécifications'
+    spec_state = BASE / '.jira_specs_state.json'
 
     def log_message(self, fmt, *args):
         # Pas de contenu des tickets ou du jeton dans les logs HTTP.
@@ -1253,7 +1320,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.response(home('Adresse non autorisée.'), 403)
         if self.path == '/specifications':
-            return self.response(specifications_page(self.csrf, menu=self.specifications_menu()))
+            previous, grouping = spec_export.load_state(self.spec_state)
+            return self.response(specifications_page(self.csrf, previous, menu=self.specifications_menu(), grouping=grouping))
         if self.path in ('/', '/analyze'):
             if self.path == '/analyze' or not type(self).overview or time.monotonic()-type(self).overview[2] >= 1800:
                 try:
@@ -1319,18 +1387,22 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) > 24000:
                 raise SafetyError('Liste trop longue.')
             keys = specification_keys(raw)
+            grouping = spec_export.valid_grouping(form.get('grouping', [''])[0])
+            notices = ()
+            try:
+                spec_export.save_state(self.spec_state, keys, grouping)
+            except (spec_export.ExportError, OSError):
+                notices = ('Impossible de mémoriser la liste localement.',)
             client = self.pilot.client()
             results = specification_results(client, keys)
             metadata = {}
             for key, links, _ in results:
-                project = key.rsplit('-', 1)[0]
                 try:
-                    metadata[key] = (*client.specification_metadata(key), False) if links else (project, (), False)
+                    metadata[key] = client.specification_metadata(key)
                 except (SafetyError, AttributeError):
-                    metadata[key] = (project, (), True)
-            grouping = 'ticket' if form.get('grouping', [''])[0] == 'ticket' else 'project'
+                    metadata[key] = SpecificationMetadata(unavailable=True)
             type(self).spec_run = SpecificationRun(secrets.token_urlsafe(24), raw, getattr(client, 'url', ''),
-                                                   results, metadata, grouping, time.monotonic())
+                                                   results, metadata, grouping, time.monotonic(), notices)
         except SafetyError as exc:
             return self.response(specifications_page(self.csrf, raw[:24000], error=str(exc), menu=menu), 400)
         except Exception:

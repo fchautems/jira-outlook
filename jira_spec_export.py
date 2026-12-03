@@ -54,7 +54,7 @@ def names(value) -> tuple[str, ...]:
     found = {}
     for item in values:
         if isinstance(item, dict):
-            item = next((item[k] for k in ('name', 'value') if isinstance(item.get(k), str) and item[k].strip()), '')
+            item = next((item[k] for k in ('name', 'value', 'label') if isinstance(item.get(k), str) and item[k].strip()), '')
         if isinstance(item, str) and item.strip():
             found.setdefault(item.strip().casefold(), item.strip())
     return tuple(found.values())
@@ -76,6 +76,52 @@ def release_folder(name: str) -> str:
         clean += ' ~' + hashlib.sha256(name.casefold().encode()).hexdigest()[:10]
     return clean
 
+
+
+def project_folder(name: str) -> str:
+    if not name:
+        return 'Sans projet'
+    clean = component(name, 'Projet')
+    if clean != name or clean.casefold() == 'sans projet':
+        clean += ' ~' + hashlib.sha256(name.casefold().encode()).hexdigest()[:10]
+    return clean
+
+
+def valid_grouping(value: str) -> str:
+    return value if value in ('nested', 'project', 'ticket') else 'nested'
+
+
+def load_state(path: Path) -> tuple[str, str]:
+    try:
+        regular(path)
+        if path.stat().st_size > 32768:
+            raise ValueError
+        data = json.loads(path.read_text(encoding='utf-8'))
+        keys = data['tickets']
+        if not isinstance(keys, list) or any(not isinstance(k, str) or
+                not re.fullmatch(r'[A-Z][A-Z0-9_]*-[1-9][0-9]*', k) for k in keys):
+            raise ValueError
+        return '\n'.join(keys[:200]), valid_grouping(data.get('classement', ''))
+    except (OSError, KeyError, TypeError, ValueError):
+        return '', 'nested'
+
+
+def save_state(path: Path, keys: list[str], grouping: str) -> None:
+    if path.exists() or path.is_symlink():
+        regular(path)
+    atomic_json(path, {'tickets': keys, 'classement': valid_grouping(grouping)})
+
+
+def atomic_json(path: Path, data: dict):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=path.parent, encoding='utf-8', delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 def local_dir(path: Path) -> Path:
     path.mkdir(exist_ok=True)
@@ -158,7 +204,26 @@ def index_for(folder: Path) -> tuple[Path, dict]:
     return path, data
 
 
-def store(root: Path, release: str, group: str, source: Path, filename: str, refs: list[dict]) -> tuple[str, bool]:
+def folder_parts(group: str | tuple[str, ...]) -> tuple[str, ...]:
+    bits = (group,) if isinstance(group, str) else group
+    if not 1 <= len(bits) <= 2:
+        raise ExportError('Sous-dossier de classement invalide.')
+    # Components have already been sanitized by project_folder or validated as Jira keys.
+    if isinstance(group, tuple):
+        if not all(b and b not in ('.', '..') and not re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', b) for b in bits):
+            raise ExportError('Sous-dossier de classement invalide.')
+        return bits
+    return (component(group, 'Sans projet'),)
+
+
+def ensure_group(folder: Path, bits: tuple[str, ...]) -> Path:
+    for bit in bits:
+        folder = local_dir(folder / bit)
+    return folder
+
+
+def store(root: Path, release: str, group: str | tuple[str, ...], source: Path, filename: str,
+          refs: list[dict], destination_groups=()) -> tuple[str, bool]:
     """Keep one copy per release and record all tickets/comments pointing to it."""
     basename = filename.replace('\\', '/').rsplit('/', 1)[-1]
     ext = Path(basename).suffix
@@ -167,7 +232,6 @@ def store(root: Path, release: str, group: str, source: Path, filename: str, ref
     stem = component(basename[:-len(ext)], 'Spécification')
     clean = stem + ext
     folder = local_dir(local_dir(root) / release_folder(release))
-    destination = folder / component(group, 'Sans projet')
     index, data = index_for(folder)
     digest = sha_file(source)
     entry = data['documents'].get(digest)
@@ -177,22 +241,25 @@ def store(root: Path, release: str, group: str, source: Path, filename: str, ref
         rel = entry.get('fichier', '')
         if isinstance(rel, str):
             bits = rel.split('/')
-            if len(bits) == 2 and all(b and b not in ('.', '..') and not re.search(r'[<>:"\\|?*\x00-\x1f\x7f]', b) for b in bits):
+            if len(bits) in (2, 3) and all(b and b not in ('.', '..') and not re.search(r'[<>:"\\|?*\x00-\x1f\x7f]', b) for b in bits):
                 candidates.append(folder.joinpath(*bits))
     existing = None
     for path in candidates:
         try:
-            regular(path.parent, directory=True)
+            current = folder
+            for part in path.relative_to(folder).parts[:-1]:
+                current = current / part
+                regular(current, directory=True)
             if sha_file(path) == digest:
                 existing = path
                 break
         except (FileNotFoundError, ExportError):
             pass
     created = None
-    tmp_index = None
+    new_references = []
     try:
         if existing is None:
-            local_dir(destination)
+            destination = ensure_group(folder, folder_parts(group))
             for i in range(1000):
                 path = destination / (clean if not i else f'{stem} ({i+1}){ext}')
                 try:
@@ -216,15 +283,27 @@ def store(root: Path, release: str, group: str, source: Path, filename: str, ref
                 references.append(ref)
         data['release Jira'] = release or None
         data['documents'][digest] = {'fichier': rel, 'sources': references}
-        with tempfile.NamedTemporaryFile('w', dir=folder, encoding='utf-8', delete=False) as f:
-            tmp_index = Path(f.name)
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_index, index)
+        # Preserve the existing copy under its first location. Other folders get a local
+        # text reference rather than a second copy or an executable shortcut.
+        for target in sorted(set(destination_groups)):
+            sub = ensure_group(folder, folder_parts(target))
+            if sub == existing.parent:
+                continue
+            pointer = sub / f'{component(existing.name, "Spécification")[:65]} - renvoi {digest[:12]}.txt'
+            try:
+                handle = pointer.open('x', encoding='utf-8')
+            except FileExistsError:
+                continue
+            new_references.append(pointer)
+            with handle as f:
+                f.write('Ce document est déjà classé dans cette release.\n'
+                        f'Chemin depuis ce dossier : {os.path.relpath(existing, sub)}\n'
+                        f'Chemin dans la release : {rel}\n')
+        atomic_json(index, data)
         return f'{folder.name}/{rel}', created is not None
     except BaseException:
+        for pointer in new_references:
+            pointer.unlink(missing_ok=True)
         if created is not None:
             created.unlink(missing_ok=True)
         raise
-    finally:
-        if tmp_index is not None:
-            tmp_index.unlink(missing_ok=True)

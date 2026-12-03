@@ -18,3 +18,6 @@ venv/
 
 # Documents Jira triés localement
 /Spécifications/
+
+# Préférences locales de l’onglet Spécifications
+/.jira_specs_state.json

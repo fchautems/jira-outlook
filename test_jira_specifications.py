@@ -1,7 +1,9 @@
+import tempfile
 import threading
 import unittest
 from html import escape
 from http.server import HTTPServer
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -126,7 +128,8 @@ class SpecificationTests(unittest.TestCase):
                         {'id': '13', 'body': f'[Document|{legacy}]'}]
         class Handler(web.Handler):
             pilot = web.Pilot(jira_factory=Client, outlook_factory=lambda: self.fail('Outlook touched'))
-        with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        with tempfile.TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Handler) as server:
+            Handler.spec_state = Path(tmp) / '.jira_specs_state.json'
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:

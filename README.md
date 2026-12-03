@@ -30,13 +30,13 @@ Un lien ouvre le document dans ton navigateur, avec tes droits Alfresco habituel
 
 ### Télécharger et classer les documents
 
-1. Colle la liste des tickets. Choisis **Par projet Jira** (par défaut) ou **Par ticket Jira**, puis lance la recherche.
+1. Colle la liste des tickets puis lance la recherche. Le tableau affiche le titre, la description, le champ Projet, la release et les liens. Par défaut le classement est **Par projet puis par ticket**. Tu peux aussi choisir **Par projet** ou **Par ticket**. La dernière liste et ce choix sont mémorisés sur ce PC, sans copies des commentaires ni de la description.
 2. Vérifie les releases affichées. L’application lit **Version cible** en priorité, puis **Versions corrigées** ; elle n’utilise pas les versions affectées. Si Jira indique plusieurs versions, le document est classé dans chacune. Si la version est absente ou illisible, il va dans **Sans release Jira**.
-3. Choisis le serveur Alfresco proposé, puis **Télécharger et classer le lot**. Le classement se fait sur ce PC dans le dossier **Spécifications**, à côté du lanceur : `Spécifications / <release> / <clé projet ou ticket> / <fichier>`. Aucun document n’est ouvert automatiquement.
+3. Choisis le serveur Alfresco proposé, puis **Télécharger et classer le lot**. Le classement se fait sur ce PC dans le dossier **Spécifications**, à côté du lanceur : `Spécifications / <release> / <nom du champ Projet> / <ticket> / <fichier>`. Aucun document n’est ouvert automatiquement. Si le champ **Projet** n’est pas renseigné ou est ambigu, le sous-dossier s’appelle **Sans projet**.
 
 Le lot (40 fichiers uniques max. par serveur, 64 Mio max. par fichier) utilise les liens directs HTTPS sans redirection, sans transmettre la clé Jira ni reprendre la session du navigateur. Pour un document qui exige cette session, télécharge-le avec le bouton **Télécharger** ou le lien d’origine, puis utilise **Classer un fichier déjà téléchargé** sur la ligne correspondante.
 
-Un lien direct équivalent n’est téléchargé qu’une fois par lot. Le contenu des fichiers est comparé par SHA-256 dans chaque release. L’**Index des spécifications.json** conserve le chemin de l’exemplaire enregistré et tous les tickets/commentaires associés, même entre regroupements ou relances. Les fichiers différents portant le même nom restent séparés, avec un suffixe. Le dossier est exclu de Git.
+Un lien direct équivalent n’est téléchargé qu’une fois par lot. Le contenu des fichiers est comparé par SHA-256 dans chaque release. L’**Index des spécifications.json** conserve le chemin de l’exemplaire enregistré et tous les tickets/commentaires associés, même entre regroupements ou relances. Pour les autres dossiers concernés, un petit fichier de renvoi indique où retrouver le document sans le dupliquer. Les fichiers déjà classés ne sont pas déplacés. Les fichiers différents portant le même nom restent séparés, avec un suffixe. Le dossier est exclu de Git.
 
 
 ## Vérifications

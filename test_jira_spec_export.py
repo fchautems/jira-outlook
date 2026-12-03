@@ -94,24 +94,50 @@ class Storage(unittest.TestCase):
                 export.download(path, url, portal)
             self.assertFalse(path.exists())
 
-    def test_target_release_priority_and_fallback(self):
+    def test_target_release_and_project_from_ticket_field(self):
         class Client(web.JiraClient):
             def __init__(self):
-                pass
-            def target_field(self):
-                return 'customfield_212'
+                self._field_catalog = [
+                    {'id':'customfield_212', 'name':'Version cible'},
+                    {'id':'project', 'name':'Projet'},
+                    {'id':'customfield_321', 'name':'Projet'},
+                    {'id':'customfield_322', 'name':'Projet'},
+                ]
             def get(self, path, params):
                 self.seen = path, params
                 return {'key':'P-7', 'fields':self.fields}
         client = Client()
-        client.fields = {'project': {'key':'APP'}, 'customfield_212': [{'value':'Mars'}, {'name':'Mars'}],
-                         'fixVersions': [{'name':'Avril'}], 'versions': [{'name':'Février'}]}
-        self.assertEqual(client.specification_metadata('P-7'), ('APP', ('Mars',)))
+        client.fields = {'project': {'key':'APP', 'name':'Projet Jira natif'},
+                         'customfield_212': [{'value':'Mars'}, {'name':'Mars'}],
+                         'customfield_321': {'value':'Projet Alpha'},
+                         'fixVersions': [{'name':'Avril'}], 'versions': [{'name':'Février'}],
+                         'summary':'Un titre', 'description':{'type':'doc','content':[
+                             {'type':'paragraph','content':[{'type':'text','text':'Ligne 1'}]},
+                             {'type':'paragraph','content':[{'type':'text','text':'Ligne 2'}]}]}}
+        expected = web.SpecificationMetadata('Projet Alpha', ('Mars',), 'Un titre', 'Ligne 1\nLigne 2')
+        self.assertEqual(client.specification_metadata('P-7'), expected)
+        self.assertEqual(client.seen, ('/rest/api/2/issue/P-7', {
+            'fields':'project,fixVersions,summary,description,customfield_321,customfield_322,customfield_212'}))
         del client.fields['customfield_212']
-        self.assertEqual(client.specification_metadata('P-7'), ('APP', ('Avril',)))
+        self.assertEqual(client.specification_metadata('P-7').releases, ('Avril',))
+        client.fields['customfield_322'] = 'Autre projet'
+        self.assertEqual(client.specification_metadata('P-7').project, '')
+        client._field_catalog = [{'id':'project', 'name':'Projet'}]
+        self.assertEqual(client.specification_metadata('P-7').project, 'Projet Jira natif')
         del client.fields['fixVersions']
-        self.assertEqual(client.specification_metadata('P-7'), ('APP', ()))
-        self.assertEqual(client.seen, ('/rest/api/2/issue/P-7', {'fields':'project,fixVersions,customfield_212'}))
+        self.assertEqual(client.specification_metadata('P-7').releases, ())
+
+    def test_saved_specification_state_has_no_links_or_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / '.jira_specs_state.json'
+            self.assertEqual(export.load_state(p), ('', 'nested'))
+            export.save_state(p, ['T-1', 'T-2'], 'project')
+            self.assertEqual(export.load_state(p), ('T-1\nT-2', 'project'))
+            export.save_state(p, ['T-3'], 'ticket')
+            self.assertEqual(json.loads(p.read_text(encoding='utf-8')),
+                             {'tickets':['T-3'], 'classement':'ticket'})
+            p.write_text('invalid', encoding='utf-8')
+            self.assertEqual(export.load_state(p), ('', 'nested'))
 
     def test_local_http_search_batch_and_manual_upload(self):
         class Client:
@@ -122,12 +148,14 @@ class Storage(unittest.TestCase):
                 return [{'id':'13','body':'https://docs.example.invalid/adw/#/preview/s/abc'},
                         {'id':'14','body':'https://alfresco.example.invalid/unsupported'}]
             def specification_metadata(self, key):
-                return 'P', ('Release Mars',)
+                return web.SpecificationMetadata('Projet Alpha', ('Release Mars',),
+                                                 'Titre ' + key, 'Description <privée>')
         class Handler(web.Handler):
             pilot = web.Pilot(jira_factory=Client, outlook_factory=lambda: self.fail('Outlook touched'))
 
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Handler) as server:
             Handler.spec_root = Path(tmp) / 'Spécifications'
+            Handler.spec_state = Path(tmp) / '.jira_specs_state.json'
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             base = f'http://127.0.0.1:{server.server_port}'
@@ -138,8 +166,11 @@ class Storage(unittest.TestCase):
                 file.write_bytes(b'PDF example')
                 return 'spec.pdf'
             try:
-                html = post('/specifications', {'csrf': Handler.csrf, 'tickets':'P-1 P-2', 'grouping':'ticket'})
+                html = post('/specifications', {'csrf': Handler.csrf, 'tickets':'P-1 P-2', 'grouping':'nested'})
                 self.assertIn('Release Mars', html)
+                self.assertIn('<th>Titre</th><th>Description</th>', html)
+                self.assertIn('Titre P-1', html)
+                self.assertIn('Description &lt;privée&gt;', html)
                 self.assertIn('Télécharger et classer le lot', html)
                 params = {'csrf': Handler.csrf, 'nonce':Handler.spec_run.nonce, 'origin':'https://docs.example.invalid'}
                 with patch('jira_spec_export.download', side_effect=fake_download) as dl:
@@ -148,9 +179,12 @@ class Storage(unittest.TestCase):
                     dl.assert_not_called()
                     html = post('/spec-batch', params)
                     dl.assert_called_once()
-                self.assertIn('Enregistré : Release Mars/P-1/spec.pdf', html)
+                self.assertIn('Enregistré : Release Mars/Projet Alpha/P-1/spec.pdf', html)
                 folder = Handler.spec_root / 'Release Mars'
-                self.assertEqual(list(folder.glob('*/*.pdf')), [folder / 'P-1/spec.pdf'])
+                self.assertEqual(list(folder.rglob('*.pdf')), [folder / 'Projet Alpha/P-1/spec.pdf'])
+                pointers = list((folder / 'Projet Alpha/P-2').glob('*renvoi*.txt'))
+                self.assertEqual(len(pointers), 1)
+                self.assertIn('Projet Alpha/P-1/spec.pdf', pointers[0].read_text(encoding='utf-8'))
 
                 boundary = b'--TEST_SPECS'
                 body = []
@@ -164,10 +198,16 @@ class Storage(unittest.TestCase):
                 with urlopen(request, timeout=5) as response:
                     result = response.read().decode()
                 self.assertIn('P-2/observé.docx', result)
-                self.assertEqual((folder / 'P-2/observé.docx').read_bytes(), binary)
+                self.assertEqual((folder / 'Projet Alpha/P-2/observé.docx').read_bytes(), binary)
                 info = json.loads((folder / 'Index des spécifications.json').read_text(encoding='utf-8'))
                 pdf = next(d for d in info['documents'].values() if d['fichier'].endswith('.pdf'))
                 self.assertEqual({r['ticket'] for r in pdf['sources']}, {'P-1','P-2'})
+                Handler.spec_run = None  # Simulate a new app session on the same disk.
+                with urlopen(base + '/specifications', timeout=5) as response:
+                    fresh = response.read().decode()
+                self.assertIn('>P-1\nP-2</textarea>', fresh)
+                self.assertIn('value="nested" selected', fresh)
+                self.assertNotIn('Description &lt;privée&gt;', fresh)
             finally:
                 server.shutdown()
                 worker.join(3)
