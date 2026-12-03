@@ -171,7 +171,7 @@ class Storage(unittest.TestCase):
                 self.assertIn('<th scope="col">Titre</th><th scope="col">Description</th>', html)
                 self.assertIn('class="shell spec-shell"', html)
                 self.assertIn('type="hidden" name="origin" value="https://docs.example.invalid"', html)
-                self.assertNotIn('>Rechercher et télécharger</button>', html)
+                self.assertNotIn('>Rechercher et télécharger sans navigateur</button>', html)
                 self.assertIn('Titre P-1', html)
                 self.assertIn('Description &lt;privée&gt;', html)
                 self.assertIn('Télécharger et classer le lot', html)
@@ -184,7 +184,7 @@ class Storage(unittest.TestCase):
                     dl.assert_called_once()
                 self.assertIn('Enregistré : Release Mars/Projet Alpha/P-1/spec.pdf', html)
                 self.assertIn('Lot : 1 fichier(s) classé(s) ou déjà présent(s) sur 1.', html)
-                self.assertIn('>Rechercher et télécharger</button>', html)
+                self.assertIn('>Rechercher et télécharger sans navigateur</button>', html)
 
                 # A plain search never downloads. The combined action uses only the
                 # exact server approved during the preceding batch.

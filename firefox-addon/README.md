@@ -10,6 +10,6 @@ Cette version source n’est pas signée. Firefox de bureau standard exige une s
 
 ## Parcours après installation autorisée
 
-1. Faire la recherche de tickets dans l’onglet Spécifications avec Firefox.
-2. Cliquer sur l’icône de l’extension, confirmer le serveur affiché et lancer le lot.
+1. Sous Windows, lancer `Ouvrir_Jira_Outlook_Firefox.bat` pour ouvrir directement l’onglet Spécifications dans Firefox, puis faire la recherche.
+2. Dans la barre de Firefox, ouvrir le menu **Extensions** (la pièce de puzzle), sélectionner **Jira Outlook – Télécharger le lot** et lancer le lot depuis son panneau. Les boutons des autres modes, dont Edge, ne sont pas utilisés.
 3. Laisser l’onglet Jira Outlook ouvert jusqu’au bilan. Les documents se classent dans le dossier Spécifications déjà configuré.

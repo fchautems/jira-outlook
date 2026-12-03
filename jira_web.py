@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sys
+import subprocess
 import tempfile
 import time
 import webbrowser
@@ -760,6 +761,7 @@ select{font:inherit;padding:12px;border:1px solid #b8c9d9;border-radius:10px;bac
 .spec-shell{max-width:1720px}.spec-shell .tablewrap{overflow-x:visible}
 .spec-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}.spec-toolbar label{margin:0}
 .spec-target{display:block;margin:12px 0 0;overflow-wrap:anywhere}.spec-form-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:10px}
+.spec-firefox-card{border:1px solid #9cbecd;background:#eaf5fb;border-radius:13px;padding:16px;margin:16px 0}.spec-firefox-card h3{margin:0 0 9px}.spec-firefox-card p{margin:7px 0}.spec-other-modes>summary{cursor:pointer;color:#29435b;font-weight:650;margin:12px 0}
 .spec-batch-card{border:1px solid #b8d1e0;background:#f2f8fc;border-radius:13px;padding:16px;margin:16px 0}
 .spec-table{width:100%;table-layout:fixed;border-collapse:collapse}
 .spec-table thead th{background:#edf4fa;color:#3b5671;text-align:left}
@@ -1043,10 +1045,21 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
                        'Un fichier « renvoi … .txt » indique qu’un document identique est déjà classé, pas un échec. '
                        'L’index de la release conserve tous les tickets liés.</p>')
-            firefox_servers = sorted({spec_export.origin(url) for url in run.firefox_urls()})
+            firefox_links = run.firefox_urls()
+            firefox_servers = sorted({spec_export.origin(url) for url in firefox_links})
             if firefox_servers:
                 output += (f'<div hidden id="jira-firefox-bridge" data-nonce="{esc(run.nonce)}" '
-                           f'data-csrf="{esc(csrf)}" data-servers="{esc(json.dumps(firefox_servers))}"></div>')
+                           f'data-csrf="{esc(csrf)}" data-servers="{esc(json.dumps(firefox_servers))}"></div>'
+                           '<section class="spec-firefox-card"><h3>Télécharger avec Firefox</h3>'
+                           '<p>Dans la barre de Firefox, clique sur <strong>Extensions</strong> (la pièce de puzzle), '
+                           'puis sur <strong>Jira Outlook – Télécharger le lot</strong>.</p>'
+                           '<p>Dans le panneau qui s’ouvre, clique sur <strong>Télécharger et classer le lot</strong>. '
+                           'Tu n’as pas besoin du bouton Edge.</p>'
+                           f'<p class="mini">{len(firefox_links)} lien(s) direct(s) compatible(s). '
+                           'Si Jira Outlook n’apparaît pas dans le menu Extensions, le module Firefox n’est pas chargé.</p></section>')
+            else:
+                output += ('<p class="info">Aucun lien direct compatible avec le module Firefox dans ces résultats. '
+                           'Les liens d’origine restent disponibles dans le tableau.</p>')
             sites = run.origins()
             if sites:
                 if len(sites) == 1:
@@ -1060,12 +1073,13 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                     origin_control = ('<label for="spec-origin">Serveur des documents</label>'
                                       '<select id="spec-origin" name="origin" required>'
                                       f'<option value="">Choisir le serveur</option>{options}</select>')
-                output += (f'<div class="spec-batch-card"><form class="spec-toolbar" method="post" action="/spec-batch">{hidden}'
+                output += ('<details class="spec-other-modes"><summary>Autres modes de téléchargement (dont Edge)</summary>'
+                           f'<div class="spec-batch-card"><form class="spec-toolbar" method="post" action="/spec-batch">{hidden}'
                            f'{origin_control}<button name="mode" value="edge">Télécharger le lot avec Edge</button>'
                            '<button class="quiet" name="mode" value="direct">Télécharger et classer le lot sans Edge</button></form>'
                            '<p class="mini">Pour un portail qui demande une connexion : lance une fois '
                            '<code>Installer_Mode_Edge.bat</code>, puis choisis le mode Edge. Connecte-toi dans '
-                           'la fenêtre qui s’ouvre si le portail te le demande. Le lot se classe ensuite ici.</p></div>')
+                           'la fenêtre qui s’ouvre si le portail te le demande. Le lot se classe ensuite ici.</p></div></details>')
             else:
                 output += '<p class="info">Ce lot ne contient pas de lien téléchargeable automatiquement. Ouvre les liens dans le tableau.</p>'
         if run and run.notices:
@@ -1135,7 +1149,7 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             output += '</td></tr>'
         output += '</tbody></table></div></section>'
     alert = f'<p class="alert">{esc(error)}</p>' if error else ''
-    mode_hint = ' avec Edge' if download_mode == 'edge' else ''
+    mode_hint = ' avec Edge' if download_mode == 'edge' else ' sans navigateur'
     download_search = (f'<button type="submit" name="download_server" value="{esc(server)}">Rechercher et télécharger{mode_hint}</button>'
                        f'<span class="mini">Serveur mémorisé : {esc(urlsplit(server).netloc)}</span>') if server else ''
     form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
@@ -1152,8 +1166,10 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
             f'<option value="project"{" selected" if grouping == "project" else ""}>Par projet</option>'
             f'<option value="ticket"{" selected" if grouping == "ticket" else ""}>Par ticket</option>'
             '</select>'
-            f'<div class="spec-form-actions"><button type="submit" class="quiet">Rechercher les liens Alfresco</button>{download_search}</div>'
-            '</form></section>')
+            '<div class="spec-form-actions"><button type="submit">Rechercher les liens Alfresco</button></div>'
+            + (f'<details class="spec-other-modes"><summary>Raccourci d’un autre mode mémorisé</summary>'
+               f'<div class="spec-form-actions">{download_search}</div></details>' if download_search else '')
+            + '</form></section>')
     return render(form + output, menu, active='specs')
 
 
@@ -1883,6 +1899,25 @@ def choose_files() -> tuple[Path, Path]:
     return env, config
 
 
+
+def open_in_firefox(url: str) -> bool:
+    for name in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+        root = os.environ.get(name)
+        if root:
+            for suffix in (('Mozilla Firefox', 'firefox.exe'), ('Programs', 'Mozilla Firefox', 'firefox.exe')):
+                exe = Path(root).joinpath(*suffix)
+                if exe.is_file():
+                    try:
+                        subprocess.Popen([str(exe), '-new-tab', url])
+                        return True
+                    except OSError:
+                        continue
+    try:
+        subprocess.Popen(['firefox.exe', '-new-tab', url])
+        return True
+    except OSError:
+        return False
+
 def main():
     if sys.platform != 'win32':
         print('Ce programme doit être lancé sur Windows avec Outlook classique.')
@@ -1899,13 +1934,17 @@ def main():
     print(f'[4/4] Interface prête : {url}', flush=True)
     print('Le navigateur va s’ouvrir. Si ce n’est pas le cas, ouvre l’adresse ci-dessus.', flush=True)
     print('Fermer cette fenêtre arrête l’interface.', flush=True)
-    try:
-        os.startfile(url)
-    except OSError:
+    if os.environ.get('JIRA_OUTLOOK_BROWSER') == 'firefox':
+        if not open_in_firefox(url + 'specifications'):
+            print(f'Firefox n’a pas démarré. Ouvre cette adresse dans Firefox : {url}specifications', flush=True)
+    else:
         try:
-            webbrowser.open(url)
-        except Exception:
-            pass  # L'adresse locale reste visible pour ouvrir l'interface.
+            os.startfile(url)
+        except OSError:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass  # L’adresse locale reste visible pour ouvrir l’interface.
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 import jira_web as web
 
@@ -15,6 +16,18 @@ SPEC = SITE + '/demo/wcservice/api/node/content/workspace/SpacesStore/12345678-1
 
 
 class FirefoxTest(unittest.TestCase):
+    def test_firefox_launcher_opens_the_requested_tab_without_falling_back_to_edge(self):
+        url = 'http://127.0.0.1:9876/specifications'
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {'ProgramFiles':tmp}, clear=True):
+            exe = Path(tmp) / 'Mozilla Firefox' / 'firefox.exe'
+            exe.parent.mkdir()
+            exe.touch()
+            with patch('jira_web.subprocess.Popen') as start:
+                self.assertTrue(web.open_in_firefox(url))
+                start.assert_called_once_with([str(exe), '-new-tab', url])
+            with patch('jira_web.subprocess.Popen', side_effect=OSError):
+                self.assertFalse(web.open_in_firefox(url))
+
     def test_browser_batch_through_authenticated_loopback_api(self):
         class FakeJira:
             url = 'https://jira.example.invalid'
@@ -40,6 +53,10 @@ class FirefoxTest(unittest.TestCase):
                 csrf = Handler.csrf
                 page = request('/specifications', {'csrf':csrf, 'tickets':'ABC-1'})
                 self.assertIn('jira-firefox-bridge', page)
+                self.assertIn('<h3>Télécharger avec Firefox</h3>', page)
+                self.assertIn('Jira Outlook – Télécharger le lot</strong>', page)
+                self.assertLess(page.index('<h3>Télécharger avec Firefox</h3>'), page.index('Autres modes de téléchargement'))
+                self.assertIn('<details class="spec-other-modes"><summary>Autres modes de téléchargement (dont Edge)', page)
                 common = {'csrf':csrf, 'nonce':Handler.spec_run.nonce}
                 for params in ({'server':SITE}, dict(common, server='https://wrong.example.invalid')):
                     with self.assertRaises(HTTPError):
