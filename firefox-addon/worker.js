@@ -18,23 +18,40 @@ function safePlan(plan, expected) {
 }
 
 async function appPost(job, route, params) {
-  const [{result}] = await browser.scripting.executeScript({
-    target: {tabId: job.tab},
-    func: async (expectedApp, expectedNonce, route, params) => {
-      const bridge = document.querySelector('#jira-firefox-bridge');
-      if (location.origin !== expectedApp || bridge?.dataset.nonce !== expectedNonce ||
-          !['/spec-firefox-plan', '/spec-firefox-file', '/spec-firefox-finish'].includes(route)) {
-        throw new Error('Onglet du lot fermé ou remplacé.');
-      }
-      const body = new URLSearchParams({...params, nonce:expectedNonce, csrf:bridge.dataset.csrf});
-      const response = await fetch(route, {method:'POST', body, credentials:'same-origin'});
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'L’application a refusé ce lot.');
-      return data;
-    },
-    args: [job.app, job.nonce, route, params]
-  });
-  return result;
+  let injected;
+  try {
+    injected = await browser.scripting.executeScript({
+      target: {tabId: job.tab},
+      func: async (expectedApp, expectedNonce, route, params) => {
+        const bridge = document.querySelector('#jira-firefox-bridge');
+        if (location.origin !== expectedApp || bridge?.dataset.nonce !== expectedNonce ||
+            !['/spec-firefox-plan', '/spec-firefox-file', '/spec-firefox-finish'].includes(route)) {
+          return {problem:'La page de résultats a changé. Relance la recherche dans Jira Outlook.'};
+        }
+        const body = new URLSearchParams({...params, nonce:expectedNonce, csrf:bridge.dataset.csrf});
+        let response;
+        try {
+          response = await fetch(new URL(route, location.origin), {method:'POST', body, credentials:'same-origin'});
+        } catch (_) {
+          return {problem:'Firefox n’arrive pas à joindre l’application locale. Vérifie qu’elle est à jour et toujours ouverte.'};
+        }
+        let data;
+        try {
+          data = await response.json();
+        } catch (_) {
+          return {problem:'L’application locale n’a pas renvoyé le résultat attendu. Vérifie la version de Jira Outlook.'};
+        }
+        if (!response.ok) return {problem:data.error || 'L’application a refusé ce lot.'};
+        return {data};
+      },
+      args: [job.app, job.nonce, route, params]
+    });
+  } catch (_) {
+    throw new Error('Firefox n’a plus accès à l’onglet Jira Outlook. Reviens aux résultats et rouvre l’extension.');
+  }
+  const reply = injected?.[0]?.result;
+  if (!reply?.data) throw new Error(reply?.problem || 'Firefox n’a pas pu lire la réponse de l’application locale.');
+  return reply.data;
 }
 
 async function getFile(spec) {
@@ -60,11 +77,13 @@ async function batch(job, report, cancelled) {
   if (current.origin !== job.app || current.protocol !== 'http:' || current.hostname !== '127.0.0.1' ||
       !SPEC_PATH.test(current.pathname) || running.has(job.tab)) return {message:'Lot déjà en cours ou onglet non reconnu.'};
   running.add(job.tab);
+  let stage = 'Préparation du lot';
   try {
     const plan = await appPost(job, '/spec-firefox-plan', {server:job.server});
     if (!safePlan(plan, job.server)) throw new Error('Plan de téléchargement non reconnu.');
     for (const spec of plan.jobs) {
       if (cancelled()) break;
+      stage = `Fichier ${spec.index + 1} sur ${plan.jobs.length}`;
       report(`Téléchargement ${spec.index + 1} sur ${plan.jobs.length}…`);
       let id, item;
       try {
@@ -78,6 +97,7 @@ async function batch(job, report, cancelled) {
       // Remove only this new staged download, and only after a confirmed local copy.
       if (info.classified) await browser.downloads.removeFile(id).catch(() => {});
     }
+    stage = 'Bilan du lot';
     const result = await appPost(job, '/spec-firefox-finish', {batch:plan.token});
     await browser.scripting.executeScript({
       target: {tabId: job.tab},
@@ -88,8 +108,9 @@ async function batch(job, report, cancelled) {
       args: [job.app, job.nonce]
     }).catch(() => {});
     return {message: result.message};
-  } catch (_) {
-    return {message: 'Le lot est interrompu. Vérifie la session du portail et garde ouvert l’onglet Jira Outlook.'};
+  } catch (error) {
+    const reason = String(error?.message || 'Le lot est interrompu.').slice(0, 240);
+    return {message: `${stage} : ${reason}`};
   } finally {
     running.delete(job.tab);
   }

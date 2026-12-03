@@ -1381,7 +1381,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'")
+        # Firefox MV3 uses the page's network context for the local bridge.
+        # Permit only this application's own origin, and only on these views.
+        csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'"
+        if self.path in ('/specifications', '/spec-batch', '/spec-import', '/spec-firefox-result'):
+            csp += "; connect-src 'self'"
+        self.send_header('Content-Security-Policy', csp)
         self.end_headers()
         self.wfile.write(body)
 

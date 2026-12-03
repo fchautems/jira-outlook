@@ -16,6 +16,30 @@ SPEC = SITE + '/demo/wcservice/api/node/content/workspace/SpacesStore/12345678-1
 
 
 class FirefoxTest(unittest.TestCase):
+    def test_firefox_network_is_allowed_only_to_the_local_app_on_spec_views(self):
+        class HeadersOnly:
+            def __init__(self, path):
+                self.path = path
+                self.headers = {}
+                self.wfile = type('Buffer', (), {'write': lambda *a: None})()
+            def send_response(self, status):
+                pass
+            def send_header(self, key, value):
+                self.headers[key] = value
+            def end_headers(self):
+                pass
+
+        for path in ('/specifications', '/spec-batch', '/spec-import', '/spec-firefox-result', '/table'):
+            handler = HeadersOnly(path)
+            web.Handler.response(handler, b'fixture')
+            csp = handler.headers['Content-Security-Policy']
+            self.assertIn("default-src 'none'", csp)
+            if path == '/table':
+                self.assertNotIn('connect-src', csp)
+            else:
+                self.assertIn("connect-src 'self'", csp)
+                self.assertNotIn('https:', csp)
+
     def test_firefox_launcher_opens_the_requested_tab_without_falling_back_to_edge(self):
         url = 'http://127.0.0.1:9876/specifications'
         with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {'ProgramFiles':tmp}, clear=True):
