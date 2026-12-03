@@ -35,6 +35,35 @@ class SpecificationTests(unittest.TestCase):
                'https://other.example.invalid/?next=/share/s/sample')
         self.assertEqual(web.alfresco_links(raw), [quick, workspace])
 
+    def test_download_preserves_origin_and_uses_attachment(self):
+        node = 'c4980e44-92ac-41a5-91dc-2b2183c61de8'
+        api = 'https://docs.example.invalid:8443/alfresco/api/-default-/public/alfresco/versions/1'
+        cases = {
+            'https://docs.example.invalid:8443/share/s/token_1': api + '/shared-links/token_1/content?attachment=true',
+            'https://docs.example.invalid:8443/adw/#/preview/s/token-2?ignored=1': api + '/shared-links/token-2/content?attachment=true',
+            'https://docs.example.invalid:8443/share/page/site/testing/document-details?nodeRef=workspace%3A%2F%2FSpacesStore%2F' + node:
+                api + '/nodes/' + node + '/content?attachment=true',
+        }
+        for source, target in cases.items():
+            self.assertEqual(web.alfresco_download_url(source), target)
+            result = web.specifications_page('token', results=[('ABC-1', [(source, '')], '')]).decode()
+            self.assertIn('href="' + escape(target) + '"', result)
+            self.assertIn('href="' + escape(source) + '"', result)
+            self.assertIn('>Télécharger</a>', result)
+
+    def test_no_generated_download_for_ambiguous_or_insecure_urls(self):
+        for source in (
+            'https://docs.example.invalid/share/s/../secret',
+            'https://docs.example.invalid/share/s/token%2fsecret',
+            'https://docs.example.invalid/share/?next=/share/s/token',
+            'http://docs.example.invalid/share/s/token',
+            'https://docs.example.invalid@other.example.invalid/share/s/token',
+            'https://docs.example.invalid/share/page/document-details?nodeRef=not-a-node',
+        ):
+            self.assertIsNone(web.alfresco_download_url(source))
+            result = web.specifications_page('token', results=[('ABC-1', [(source, '')], '')]).decode()
+            self.assertNotIn('>Télécharger</a>', result)
+
     def test_structured_jira_comment(self):
         url = 'https://docs-alfresco.example.invalid/s/x'
         body = {'type': 'doc', 'content': [{'type': 'paragraph', 'content': [

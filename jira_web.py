@@ -17,7 +17,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 from jira_outlook_v8 import (Config, Executor, Mail, OutlookAccess, SafetyError,
                              latest, mail_keys, norm, ticket_of, metadata_check)
@@ -693,7 +693,7 @@ select{font:inherit;padding:12px;border:1px solid #b8c9d9;border-radius:10px;bac
 .settings-panel .setting-status{margin:8px 0;font-size:13px}.settings-panel button{margin-top:12px}
 .num{text-align:right}.loading{position:fixed;inset:0;background:#fffffff2;display:none;align-items:center;justify-content:center;z-index:10;text-align:center}.loading.active{display:flex}.loading strong{font-size:24px}.mini{font-size:12px;color:#64778e}.info{background:#eaf4fa;padding:12px;border-radius:10px}
 .issues th button{border:0;background:transparent;color:inherit;padding:0;font:inherit;text-align:left;cursor:pointer}.issues th button:hover,.issues th button:focus{color:#145d83;text-decoration:underline}.issues th[aria-sort="ascending"] button:after{content:" ▲"}.issues th[aria-sort="descending"] button:after{content:" ▼"}.issues tr.processed{opacity:.65}.issues tr.processed:hover{background:inherit}
-.app-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}.app-tabs [aria-current=page]{background:#145d83;color:white}#spec-tickets{display:block;width:min(100%,900px);font:inherit;border:1px solid #b8c9d9;border-radius:10px;padding:12px;resize:vertical}.spec-links{overflow-wrap:anywhere}
+.app-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}.app-tabs [aria-current=page]{background:#145d83;color:white}#spec-tickets{display:block;width:min(100%,900px);font:inherit;border:1px solid #b8c9d9;border-radius:10px;padding:12px;resize:vertical}.spec-links{overflow-wrap:anywhere}.spec-download{font-size:13px;padding:6px 12px;margin:2px 6px}
 @media(max-width:650px){.shell{margin:18px auto}.card{padding:20px}.grid{grid-template-columns:1fr}form.row{flex-direction:column}}
 '''
 
@@ -835,6 +835,41 @@ def specification_results(client, keys: list[str]) -> list[tuple]:
     return results
 
 
+ALFRESCO_CONTENT_API = '/alfresco/api/-default-/public/alfresco/versions/1'
+ALFRESCO_NODE_ID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+
+
+def alfresco_download_url(url: str) -> str | None:
+    """Build a documented download URL on the same HTTPS origin; never fetch it here."""
+    if chr(92) in url or any(c.isspace() or ord(c) < 32 for c in url):
+        return None
+    try:
+        part = urlsplit(url)
+        if part.scheme != 'https' or not part.hostname or part.username is not None or part.password is not None:
+            return None
+        _ = part.port  # Reject malformed URL ports.
+    except ValueError:
+        return None
+
+    shared = re.fullmatch(r'/share/s/([A-Za-z0-9_-]{1,128})/?', part.path, re.I)
+    if not shared:
+        shared = re.fullmatch(r'/preview/s/([A-Za-z0-9_-]{1,128})/?(?:[?].*)?', part.fragment, re.I)
+    if shared:
+        endpoint = f'{ALFRESCO_CONTENT_API}/shared-links/{shared.group(1)}/content'
+    elif re.fullmatch(r'/share/page/(?:site/[^/]+/)?document-details/?', part.path, re.I):
+        try:
+            refs = parse_qs(part.query, max_num_fields=100).get('nodeRef', [])
+        except ValueError:
+            return None
+        node = re.fullmatch('workspace://SpacesStore/(' + ALFRESCO_NODE_ID + ')', refs[0]) if len(refs) == 1 else None
+        if not node:
+            return None
+        endpoint = f'{ALFRESCO_CONTENT_API}/nodes/{node.group(1)}/content'
+    else:
+        return None
+    return urlunsplit((part.scheme, part.netloc, endpoint, 'attachment=true', ''))
+
+
 def specifications_page(csrf: str, raw='', results=None, base='', error='', menu='') -> bytes:
     esc = html.escape
     output = ''
@@ -860,14 +895,20 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                                   'rel="noopener noreferrer">Voir le commentaire</a>')
                     display = urlsplit(url)
                     label = display.netloc + display.path
+                    if display.fragment.startswith('/preview/s/'):
+                        label += '#' + display.fragment.partition('?')[0]
+                    transfer = alfresco_download_url(url)
+                    download = (f' <a class="button quiet spec-download" href="{esc(transfer, quote=True)}" '
+                                'target="_blank" rel="noopener noreferrer">Télécharger</a>') if transfer else ''
                     output += (f'<li><a href="{esc(url, quote=True)}" target="_blank" '
-                               f'rel="noopener noreferrer">{esc(label)}</a>{anchor}</li>')
+                               f'rel="noopener noreferrer">{esc(label)}</a>{download}{anchor}</li>')
                 output += '</ul>'
             output += '</article>'
         output += '</section>'
     alert = f'<p class="alert">{esc(error)}</p>' if error else ''
     form = (f'<section class="card"><h1>Spécifications</h1><p>Retrouve les liens Alfresco dans les commentaires Jira. '
-            f'Aucune modification dans Jira ou Outlook. Les documents ne sont pas téléchargés.</p>{alert}'
+            f'Aucune modification dans Jira ou Outlook. Le bouton Télécharger utilise ton accès Alfresco. '
+            f'Si le téléchargement direct ne répond pas, ouvre le lien d’origine.</p>{alert}'
             f'<form action="/specifications" method="post" autocomplete="off">'
             f'<input type="hidden" name="csrf" value="{esc(csrf, quote=True)}">'
             '<label for="spec-tickets">Tickets Jira</label><textarea id="spec-tickets" name="tickets" rows="5" '
