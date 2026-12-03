@@ -48,6 +48,26 @@ class EdgeTests(unittest.IsolatedAsyncioTestCase):
                     await edge.download_file(None, URL, SERVER, dest, True, ERRORS)
             self.assertFalse(dest.exists())
 
+    async def test_distinguishes_an_auth_page_from_a_link_that_is_not_an_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'classification'
+            with patch('jira_spec_edge.enter_download', side_effect=FakeBrowserTimeout):
+                for current, auth in [(SERVER + '/overview', False), (SERVER + '/sso/login', True),
+                                      ('https://identity.example.invalid/auth', True)]:
+                    with self.assertRaises(edge.NoBrowserDownload) as failure:
+                        await edge.download_file(SimpleNamespace(url=current), URL, SERVER, dest, False, ERRORS)
+                    self.assertEqual(failure.exception.sign_in, auth)
+
+    async def test_rejects_text_in_place_of_expected_word_document(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dest = Path(tmp) / 'download', Path(tmp) / 'classification'
+            src.write_text('Access denied.', encoding='utf-8')
+            download = SimpleNamespace(url=URL, suggested_filename='Error.txt', path=AsyncMock(return_value=src))
+            with patch('jira_spec_edge.enter_download', return_value=download):
+                with self.assertRaisesRegex(edge.ExportError, 'au lieu du document'):
+                    await edge.download_file(None, URL, SERVER, dest, False, ERRORS)
+            self.assertFalse(dest.exists())
+
     async def test_rejects_login_pages_even_if_named_like_a_document(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dest = Path(tmp) / 'download', Path(tmp) / 'classification'

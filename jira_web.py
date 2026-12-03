@@ -970,6 +970,9 @@ class SpecificationRun:
     grouping: str
     created: float
     notices: tuple[str, ...] = ()
+    retry: tuple[str, ...] = ()
+    retry_server: str = ''
+    retry_mode: str = ''
 
     def links(self):
         for key, links, _ in self.results:
@@ -1026,7 +1029,7 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
         if run and total:
             output += f'<p>Dossier local : <code>{esc(str(root))}</code></p>'
             output += ('<p class="mini">Un fichier identique n’est gardé qu’une fois par release. '
-                       'Pour les autres tickets, un renvoi indique où le retrouver. '
+                       'Un fichier « renvoi … .txt » indique qu’un document identique est déjà classé, pas un échec. '
                        'L’index de la release conserve tous les tickets liés.</p>')
             sites = run.origins()
             if sites:
@@ -1051,6 +1054,10 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                 output += '<p class="info">Ce lot ne contient pas de lien téléchargeable automatiquement. Ouvre les liens dans le tableau.</p>'
         if run and run.notices:
             output += '<ul class="info">' + ''.join(f'<li>{esc(n)}</li>' for n in run.notices) + '</ul>'
+            if run.retry:
+                output += (f'<form class="spec-form-actions" method="post" action="/spec-batch">{hidden}'
+                           '<button name="retry" value="1">Réessayer seulement les fichiers non classés</button>'
+                           '</form>')
         output += ('<div class="tablewrap"><table class="spec-table" role="table">'
                    '<colgroup><col style="width:9%"><col style="width:23%"><col style="width:32%">'
                    '<col style="width:13%"><col style="width:23%"></colgroup><thead><tr>'
@@ -1475,6 +1482,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def spec_batch(self, form):
         run = self.authorized_spec_run(form.get('csrf', [''])[0], form.get('nonce', [''])[0])
+        if form.get('retry', [''])[0] == '1':
+            if not run.retry or run.retry_server not in run.origins() or run.retry_mode not in ('edge', 'direct'):
+                raise SafetyError('Aucun téléchargement à reprendre.')
+            run.notices = ()
+            return self.download_spec_run(run, run.retry_server, run.retry_mode, retry=True)
         approved = form.get('origin', [''])[0]
         if approved not in run.origins():
             raise SafetyError('Choisis un serveur Alfresco proposé dans les résultats.')
@@ -1486,27 +1498,38 @@ class Handler(BaseHTTPRequestHandler):
             run.notices += ('Impossible de mémoriser le serveur localement.',)
         return self.download_spec_run(run, approved, mode)
 
-    def download_spec_run(self, run, approved, mode='direct'):
+    def download_spec_run(self, run, approved, mode='direct', retry=False):
+        remaining = set(run.retry) if retry else None
+        run.retry = ()
+        run.retry_server, run.retry_mode = approved, mode
         usable = {}
         for _, url, _ in run.links():
             download = alfresco_download_url(url)
-            if download and spec_export.origin(download) == approved:
+            if download and spec_export.origin(download) == approved and (remaining is None or download in remaining):
                 usable.setdefault(download, url)
         if len(usable) > spec_export.MAX_BATCH:
             run.notices = (f'Ce lot dépasse {spec_export.MAX_BATCH} fichiers uniques. Relance avec une liste plus courte.',)
             return self.show_spec_run(run)
         notices = list(run.notices)
-        successful = 0
+        downloaded, reused, failed = set(), set(), set()
+
         def keep(download, path, filename):
-            nonlocal successful
             outcomes = run.store(self.spec_root, usable[download], path, filename)
             notices.extend(outcomes)
-            successful += bool(outcomes) and all(not result.startswith('Classement impossible') for result in outcomes)
+            if not outcomes or any(result.startswith('Classement impossible') for result in outcomes):
+                failed.add(download)
+            elif any(result.startswith('Enregistré : ') for result in outcomes):
+                downloaded.add(download)
+            else:
+                reused.add(download)
 
         def failure(download, detail):
+            failed.add(download)
             url = usable[download]
             key = next(key for key, linked, _ in run.links() if linked == url)
-            notices.append(f'{key} : {detail}')
+            filename = spec_export.legacy_filename(urlsplit(url).path)
+            label = f'{key} / {filename}' if filename else key
+            notices.append(f'Échec : {label} : {detail}')
 
         if mode == 'edge':
             try:
@@ -1524,7 +1547,13 @@ class Handler(BaseHTTPRequestHandler):
                     except (spec_export.ExportError, OSError) as exc:
                         detail = str(exc) if isinstance(exc, spec_export.ExportError) else 'Écriture du fichier impossible.'
                         failure(download, detail)
-        run.notices = (f'Lot : {successful} fichier(s) classé(s) ou déjà présent(s) sur {len(usable)}.', *notices)
+        successful = downloaded | reused
+        skipped = len(usable) - len(successful) - len(failed)
+        run.retry = tuple(url for url in usable if url not in successful)
+        counts = (f'{len(downloaded)} nouveau(x), {len(reused)} déjà présent(s), '
+                  f'{len(failed)} en échec, {skipped} non tenté(s).')
+        run.notices = (f'Lot : {len(successful)} fichier(s) classé(s) ou déjà présent(s) sur {len(usable)}.',
+                       counts, *notices)
         return self.show_spec_run(run)
 
     def spec_import(self):

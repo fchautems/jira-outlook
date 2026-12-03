@@ -206,6 +206,22 @@ class Storage(unittest.TestCase):
                         keep(urls[0], path, 'spec.pdf')
                     return {}
 
+                one_failure = {'tries': 0}
+                def failing_once(site, urls, keep):
+                    one_failure['tries'] += 1
+                    if one_failure['tries'] == 1:
+                        return {urls[0]: 'Exemple en échec'}
+                    return fake_edge(site, urls, keep)
+
+                with patch('jira_spec_edge.fetch_batch', side_effect=failing_once):
+                    failure_page = post('/spec-batch', dict(params, nonce=Handler.spec_run.nonce, mode='edge'))
+                    self.assertIn('1 en échec, 0 non tenté(s).', failure_page)
+                    self.assertIn('Réessayer seulement les fichiers non classés', failure_page)
+                    retry_page = post('/spec-batch', {'csrf':Handler.csrf, 'nonce':Handler.spec_run.nonce, 'retry':'1'})
+                    self.assertIn('0 nouveau(x), 1 déjà présent(s), 0 en échec', retry_page)
+                    self.assertNotIn('Réessayer seulement les fichiers non classés', retry_page)
+                    self.assertEqual(one_failure['tries'], 2)
+
                 with patch('jira_spec_edge.fetch_batch', side_effect=fake_edge) as edge, \
                         patch('jira_spec_export.download') as direct:
                     edge_page = post('/spec-batch', dict(params, nonce=Handler.spec_run.nonce, mode='edge'))

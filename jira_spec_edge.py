@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -17,7 +18,22 @@ FOLLOWUP_MS = 12000
 
 
 class NoBrowserDownload(ExportError):
-    pass
+    def __init__(self, message, sign_in=False):
+        super().__init__(message)
+        self.sign_in = sign_in
+
+
+def looks_like_sign_in(url: str, approved: str) -> bool:
+    # The page may stay on an identity provider or on a sign-in path after
+    # navigating to the document. Do not guess authentication from a timeout alone.
+    try:
+        location = urlsplit(url)
+        return location.scheme == 'https' and (
+            origin(url) != approved or bool(re.search(
+                r'(^|/)(auth|login|logon|signin|sso|adfs|oauth2|saml|cas)(/|$)',
+                location.path, re.I)))
+    except ValueError:
+        return False
 
 
 def edge_profile(server: str) -> Path:
@@ -70,7 +86,10 @@ async def download_file(page, url, approved, target, first, errors):
             # than returning to the attachment. Retry that one URL once.
             download = await enter_download(page, url, FOLLOWUP_MS, driver_error)
     except timeout_error as exc:
-        raise NoBrowserDownload('Edge n’a pas reçu de fichier. Vérifie la connexion au portail dans la fenêtre Edge.') from exc
+        sign_in = looks_like_sign_in(getattr(page, 'url', ''), approved)
+        detail = ('La connexion au portail semble incomplète dans Edge.'
+                  if sign_in else 'Ce lien n’a pas déclenché de téléchargement dans Edge.')
+        raise NoBrowserDownload(detail, sign_in) from exc
     validate_url(download.url, approved)
     try:
         source = Path(await asyncio.wait_for(download.path(), timeout=65))
@@ -80,10 +99,12 @@ async def download_file(page, url, approved, target, first, errors):
     except driver_error as exc:
         raise ExportError('Edge a interrompu ou bloqué le téléchargement.') from exc
     filename = download.suggested_filename
-    if Path(filename).suffix.lower() not in DOCUMENT_EXTENSIONS:
-        fallback = legacy_filename(urlsplit(url).path)
-        if fallback and not Path(filename).suffix:
-            filename = fallback
+    fallback = legacy_filename(urlsplit(url).path)
+    if fallback and not Path(filename).suffix:
+        filename = fallback
+    if (fallback and Path(fallback).suffix.lower() in DOCUMENT_EXTENSIONS
+            and Path(fallback).suffix.lower() != '.txt' and Path(filename).suffix.lower() == '.txt'):
+        raise ExportError('Le portail a renvoyé un fichier texte au lieu du document demandé.')
     check_downloaded_file(source, filename)
     shutil.copyfile(source, target)
     await download.delete()
@@ -115,9 +136,10 @@ async def run_edge_batch(approved, urls, on_file):
                             first = False
                         except NoBrowserDownload as exc:
                             failures[url] = str(exc)
-                            if first:
+                            if exc.sign_in:
                                 # Don't repeat the same sign-in failure for every URL.
                                 break
+                            first = False
                         except (ExportError, OSError) as exc:
                             first = False
                             failures[url] = str(exc) if isinstance(exc, ExportError) else 'Écriture du fichier impossible.'
