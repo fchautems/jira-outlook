@@ -830,7 +830,7 @@ def alfresco_links(body) -> list[str]:
             workspace_share = re.match(r'^/preview/s/[^/?]+(?:/|[?]|$)', unquote(part.fragment), re.I)
             if (not re.search(r'(^|[.-])alfresco([.-]|$)', host, re.I)
                     and not re.search(r'/(alfresco(?:-service)?(?:/|$)|share/page(?:/|$))', path)
-                    and not quick_share and not workspace_share):
+                    and not quick_share and not workspace_share and not spec_export.legacy_filename(part.path)):
                 continue
             key = (part.scheme.lower(), host.lower(), port, part.path, part.query, part.fragment)
             links.setdefault(key, url)
@@ -855,11 +855,11 @@ def specification_results(client, keys: list[str]) -> list[tuple]:
 
 
 ALFRESCO_CONTENT_API = '/alfresco/api/-default-/public/alfresco/versions/1'
-ALFRESCO_NODE_ID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+ALFRESCO_NODE_ID = spec_export.ALFRESCO_NODE_ID
 
 
 def alfresco_download_url(url: str) -> str | None:
-    """Build a documented download URL on the same HTTPS origin; never fetch it here."""
+    """Recognize a direct HTTPS URL or build one on the same origin; do not fetch here."""
     if chr(92) in url or any(c.isspace() or ord(c) < 32 for c in url):
         return None
     try:
@@ -869,6 +869,13 @@ def alfresco_download_url(url: str) -> str | None:
         _ = part.port  # Reject malformed URL ports.
     except ValueError:
         return None
+
+    legacy_name = spec_export.legacy_filename(part.path)
+    if legacy_name:
+        if part.query:  # Keep gated or signed URLs as browser links only, without copying queries into the batch.
+            return None
+        endpoint = part.path.rsplit('/', 1)[0] + '/' + quote(legacy_name, safe='')
+        return urlunsplit((part.scheme, part.netloc, endpoint, '', ''))
 
     shared = re.fullmatch(r'/share/s/([A-Za-z0-9_-]{1,128})/?', part.path, re.I)
     if not shared:
@@ -983,7 +990,7 @@ def specifications_page(csrf: str, raw='', results=None, base='', error='', menu
                         anchor = (f' <a class="mini" href="{esc(src, quote=True)}" target="_blank" '
                                   'rel="noopener noreferrer">Voir le commentaire</a>')
                     display = urlsplit(url)
-                    label = display.netloc + display.path
+                    label = spec_export.legacy_filename(display.path) or (display.netloc + display.path)
                     if display.fragment.startswith('/preview/s/'):
                         label += '#' + display.fragment.partition('?')[0]
                     transfer = alfresco_download_url(url)

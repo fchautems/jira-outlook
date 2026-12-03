@@ -11,7 +11,7 @@ import tempfile
 import time
 from email.message import Message
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 MAX_FILE = 64 * 1024**2
 MAX_BATCH = 40
@@ -19,6 +19,25 @@ DOCUMENT_EXTENSIONS = {
     '.pdf', '.doc', '.docx', '.odt', '.rtf', '.txt', '.xls', '.xlsx', '.ods', '.csv', '.ppt', '.pptx',
     '.odp', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.md', '.zip',
 }
+
+
+ALFRESCO_NODE_ID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+LEGACY_CONTENT_PATH = re.compile(
+    r'(?:/[A-Za-z0-9_-]+)*/wcservice/api/node/content/workspace/SpacesStore/'
+    + ALFRESCO_NODE_ID + r'/([^/]{1,2048})', re.I)
+
+
+def legacy_filename(path: str) -> str | None:
+    match = LEGACY_CONTENT_PATH.fullmatch(path)
+    if not match:
+        return None
+    try:
+        filename = unquote(match.group(1), errors='strict')
+    except UnicodeError:
+        return None
+    if filename in ('.', '..') or re.search(r'[/\\%\x00-\x1f\x7f]', filename):
+        return None
+    return filename
 
 
 class ExportError(ValueError):
@@ -87,10 +106,12 @@ def download(path: Path, url: str, approved: str) -> str:
     import requests
 
     parts = urlsplit(url)
+    legacy_name = legacy_filename(parts.path) if not parts.query else None
+    api = (parts.query == 'attachment=true' and re.fullmatch(
+        r'/alfresco/api/-default-/public/alfresco/versions/1/'
+        r'(?:nodes|shared-links)/[A-Za-z0-9_-]{1,128}/content', parts.path))
     if (parts.scheme != 'https' or parts.username is not None or not parts.hostname or
-            not re.fullmatch(r'/alfresco/api/-default-/public/alfresco/versions/1/'
-                             r'(?:nodes|shared-links)/[A-Za-z0-9_-]{1,128}/content', parts.path) or
-            parts.query != 'attachment=true' or parts.fragment or origin(url) != approved):
+            not (api or legacy_name) or parts.fragment or origin(url) != approved):
         raise ExportError('Adresse de téléchargement non autorisée.')
     try:
         with requests.Session() as session:
@@ -100,12 +121,15 @@ def download(path: Path, url: str, approved: str) -> str:
                     raise ExportError(f'Alfresco HTTP {res.status_code} : utilise le navigateur puis Classe un fichier.')
                 meta = Message()
                 meta['Content-Disposition'] = res.headers.get('Content-Disposition', '')
-                filename = meta.get_filename()
-                if not filename or meta.get_content_disposition() != 'attachment':
-                    raise ExportError('Alfresco n’a pas renvoyé de fichier joint. Essaie dans le navigateur.')
-                if res.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() in (
-                        'text/html', 'application/xhtml+xml', 'application/json'):
+                filename = meta.get_filename() or legacy_name
+                mime = res.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+                if mime in ('text/html', 'application/xhtml+xml', 'application/json', 'text/xml',
+                            'application/xml') or mime.endswith(('+json', '+xml')):
                     raise ExportError('Alfresco a renvoyé une page ou un message, pas un document.')
+                legacy_document = legacy_name and (mime == 'application/octet-stream' or mime == 'application/pdf'
+                    or mime.startswith(('application/msword', 'application/vnd.', 'image/')))
+                if not filename or (meta.get_content_disposition() != 'attachment' and not legacy_document):
+                    raise ExportError('Alfresco n’a pas renvoyé de fichier joint. Essaie dans le navigateur.')
                 size, started = 0, time.monotonic()
                 with path.open('wb') as out:
                     for chunk in res.iter_content(chunk_size=64*1024):

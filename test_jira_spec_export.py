@@ -74,6 +74,26 @@ class Storage(unittest.TestCase):
             self.assertEqual(export.download(f, url, 'https://docs.example.invalid'), 'Spécification.pdf')
             self.assertEqual(f.read_bytes(), b'%PDF-fake')
 
+    def test_legacy_transfer_can_use_document_name_from_path(self):
+        portal = 'https://portal.example.invalid'
+        url = portal + ('/docs/gateway/wcservice/api/node/content/workspace/SpacesStore/'
+                        '12345678-1234-4234-8234-123456789abc/Sp%C3%A9cification.doc')
+        session = MagicMock()
+        requests = SimpleNamespace(Session=session, RequestException=OSError)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, requests=requests):
+            path = Path(tmp) / 'file'
+            response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {'Content-Type':'application/msword'}
+            response.iter_content.return_value = [b'fake Word content']
+            self.assertEqual(export.download(path, url, portal), 'Spécification.doc')
+            self.assertEqual(path.read_bytes(), b'fake Word content')
+            path.unlink()
+            response.headers = {'Content-Type':'text/html; charset=utf-8'}
+            with self.assertRaisesRegex(export.ExportError, 'pas un document'):
+                export.download(path, url, portal)
+            self.assertFalse(path.exists())
+
     def test_target_release_priority_and_fallback(self):
         class Client(web.JiraClient):
             def __init__(self):

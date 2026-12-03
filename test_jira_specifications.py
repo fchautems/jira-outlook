@@ -64,6 +64,24 @@ class SpecificationTests(unittest.TestCase):
             result = web.specifications_page('token', results=[('ABC-1', [(source, '')], '')]).decode()
             self.assertNotIn('>Télécharger</a>', result)
 
+    def test_recognizes_legacy_content_on_a_generic_portal(self):
+        path = ('/docs/gateway/wcservice/api/node/content/workspace/SpacesStore/'
+                '12345678-1234-4234-8234-123456789abc/')
+        href = 'https://portal.example.invalid' + path + 'Spécification.doc'
+        encoded = 'https://portal.example.invalid' + path + 'Sp%C3%A9cification.doc'
+        self.assertEqual(web.alfresco_links(f'[Document|{href}]'), [href])
+        self.assertEqual(web.alfresco_download_url(href), encoded)
+        self.assertEqual(web.alfresco_download_url(encoded), encoded)
+        self.assertEqual(web.alfresco_links(f'<a href="{encoded}">Spécification</a>'), [encoded])
+        self.assertEqual(web.alfresco_links(href + '?example=1'), [href + '?example=1'])
+        self.assertIsNone(web.alfresco_download_url(href + '?example=1'))
+        for bad in (path + '%2e%2e', path + '%2Ffake.doc', path + '%252Ffake.doc',
+                    path.replace('12345678', 'not-a-node') + 'fake.doc',
+                    path.replace('/gateway', '/..') + 'fake.doc'):
+            url = 'https://portal.example.invalid' + bad
+            self.assertFalse(web.alfresco_links(url))
+            self.assertIsNone(web.alfresco_download_url(url))
+
     def test_structured_jira_comment(self):
         url = 'https://docs-alfresco.example.invalid/s/x'
         body = {'type': 'doc', 'content': [{'type': 'paragraph', 'content': [
@@ -98,11 +116,14 @@ class SpecificationTests(unittest.TestCase):
 
     def test_http_tab_post_and_origin(self):
         seen = []
+        legacy = ('https://portal.example.invalid/docs/wcservice/api/node/content/workspace/SpacesStore/'
+                  '12345678-1234-4234-8234-123456789abc/Sp%C3%A9cification.doc')
         class Client:
             url = 'https://jira.example.invalid'
             def comments(self, key, *, allow_structured):
                 seen.append((key, allow_structured))
-                return [{'id': '12', 'body': 'https://alfresco.example.invalid/test?a=1&b=2'}]
+                return [{'id': '12', 'body': 'https://alfresco.example.invalid/test?a=1&b=2'},
+                        {'id': '13', 'body': f'[Document|{legacy}]'}]
         class Handler(web.Handler):
             pilot = web.Pilot(jira_factory=Client, outlook_factory=lambda: self.fail('Outlook touched'))
         with HTTPServer(('127.0.0.1', 0), Handler) as server:
@@ -126,6 +147,10 @@ class SpecificationTests(unittest.TestCase):
                 self.assertEqual(seen, [('ABC-11', True)])
                 self.assertIn('https://alfresco.example.invalid/test?a=1&amp;b=2', page)
                 self.assertIn('focusedCommentId=12#comment-12', page)
+                self.assertIn('focusedCommentId=13#comment-13', page)
+                self.assertIn(f'href="{legacy}"', page)
+                self.assertIn('Spécification.doc', page)
+                self.assertIn('Télécharger et classer le lot', page)
                 self.assertIn('&lt;script&gt; &amp; ABC-11', page)
                 self.assertIn('noopener noreferrer', page)
             finally:
