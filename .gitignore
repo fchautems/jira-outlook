@@ -1,0 +1,17 @@
+# Configuration et données locales
+.env
+.env.*
+*.env
+.jira_web_paths.json
+jira_outlook_config*.json
+*.log
+*.sqlite*
+*.db
+*.db-*
+*.tmp
+# Python et environnement de développement
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
